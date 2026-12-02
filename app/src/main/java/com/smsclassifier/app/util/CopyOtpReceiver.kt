@@ -6,15 +6,17 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.getSystemService
+import com.smsclassifier.app.AppContainer
 
 class CopyOtpReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val otpCode = intent.getStringExtra(EXTRA_OTP_CODE).orEmpty()
         if (otpCode.isBlank()) return
 
-        val clipboard = context.getSystemService<android.content.ClipboardManager>()
+        val clipboard = context.getSystemService<android.content.ClipboardManager>() ?: return
         val clip = android.content.ClipData.newPlainText("OTP", otpCode)
-        clipboard?.setPrimaryClip(clip)
+        if (runCatching { clipboard.setPrimaryClip(clip) }.isFailure) return
+        runCatching { AppContainer.telemetry.logOtpCopied("notification") }
         val notificationId = intent.getIntExtra(EXTRA_NOTIFICATION_ID, -1)
         if (notificationId != -1) {
             NotificationManagerCompat.from(context).cancel(notificationId)

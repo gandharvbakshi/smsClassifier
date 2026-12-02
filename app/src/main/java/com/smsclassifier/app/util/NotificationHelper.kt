@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.net.Uri
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
@@ -38,6 +39,16 @@ object NotificationHelper {
     private const val NOTIFICATION_GROUP = "sms_group"
     const val ACTION_REPLY = "com.smsclassifier.app.action.REPLY"
     const val EXTRA_REPLY_MESSAGE_ID = "replyMessageId"
+    const val ACTION_OPEN_MESSAGE = "com.smsclassifier.app.action.OPEN_MESSAGE"
+    const val EXTRA_OPEN_MESSAGE_ID = "openMessageId"
+
+    internal fun messageContentIntent(context: Context, messageId: Long): Intent =
+        Intent(context, MainActivity::class.java).apply {
+            action = ACTION_OPEN_MESSAGE
+            data = Uri.parse("smsclassifier://notification/message/$messageId")
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            putExtra(EXTRA_OPEN_MESSAGE_ID, messageId)
+        }
 
     fun createNotificationChannel(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
@@ -157,12 +168,7 @@ object NotificationHelper {
         val soundEnabled = settingsRepository.notificationSoundEnabled
         val vibrationEnabled = settingsRepository.notificationVibrationEnabled
 
-        val intent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK
-            putExtra("messageId", messageId)
-            putExtra("openDetail", true)
-            putExtra("threadId", threadId)
-        }
+        val intent = messageContentIntent(context, messageId)
         val pendingIntent = PendingIntent.getActivity(
             context,
             messageId.toInt(),
@@ -252,7 +258,8 @@ object NotificationHelper {
             if (ReplyPolicy.recipient(sender) != null) {
                 val replyIntent = Intent(context, MainActivity::class.java).apply {
                     action = ACTION_REPLY
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+                    data = Uri.parse("smsclassifier://notification/reply/$messageId")
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
                     putExtra(EXTRA_REPLY_MESSAGE_ID, messageId)
                 }
                 val replyPendingIntent = PendingIntent.getActivity(

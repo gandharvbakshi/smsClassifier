@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,12 +14,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.PrivacyTip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -35,15 +34,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.R
 import com.smsclassifier.app.analytics.Telemetry
-import com.smsclassifier.app.entitlement.EntitlementState
 import com.smsclassifier.app.ui.components.AppScaffold
-import com.smsclassifier.app.ui.components.HeroIcon
 import com.smsclassifier.app.ui.components.InfoCard
 import com.smsclassifier.app.ui.components.PrimaryButton
 import com.smsclassifier.app.ui.components.SecondaryButton
@@ -54,23 +52,13 @@ import kotlinx.coroutines.launch
 fun ConsentOnboardingScreen(
     isDefaultSmsApp: Boolean,
     onContinueBasic: () -> Unit,
-    onStartProTrial: suspend () -> Boolean,
-    onContinueToInbox: () -> Unit,
-    onSetDefaultSms: () -> Unit
+    onSetDefaultSms: () -> Unit,
+    onCompleteOnboarding: (suspend (analyticsOn: Boolean, crashOn: Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val consent = AppContainer.consentManager
-    val entitlementManager = AppContainer.entitlementManager
     var step by rememberSaveable { mutableStateOf(0) }
-    var entitlementState by remember { mutableStateOf(entitlementManager.currentState()) }
-    var entitlementRefresh by remember { mutableStateOf(0) }
-    val trialDaysRemaining = remember(entitlementRefresh, entitlementState) {
-        entitlementManager.trialDaysRemaining()
-    }
-    val trialLabel = remember(entitlementRefresh, entitlementState) {
-        entitlementManager.trialDurationLabel()
-    }
     val onboardingAlreadySeen = remember { consent.onboardingSeenNow() }
 
     var analyticsOn by rememberSaveable {
@@ -79,14 +67,30 @@ fun ConsentOnboardingScreen(
     var crashOn by rememberSaveable {
         mutableStateOf(if (onboardingAlreadySeen) consent.crashlyticsEnabledNow() else true)
     }
-    var trialStartInFlight by rememberSaveable { mutableStateOf(false) }
-    var trialStartError by rememberSaveable { mutableStateOf<String?>(null) }
+    var rolePrompted by rememberSaveable { mutableStateOf(false) }
+    var completionInFlight by remember { mutableStateOf(false) }
+    val onboardingScrollState = remember(step) { ScrollState(0) }
 
-    LaunchedEffect(Unit) {
-        if (entitlementManager.refreshFromServer()) {
-            entitlementRefresh++
-            entitlementState = entitlementManager.currentState()
+    val finishOnboarding = {
+        if (!completionInFlight) {
+            completionInFlight = true
+            scope.launch {
+                try {
+                    if (onCompleteOnboarding != null) {
+                        onCompleteOnboarding(analyticsOn, crashOn)
+                    } else {
+                        applyConsentChoices(consent, analyticsOn, crashOn)
+                        completeOnboarding(context, consent)
+                    }
+                    onContinueBasic()
+                } finally {
+                    completionInFlight = false
+                }
+            }
         }
+    }
+    LaunchedEffect(isDefaultSmsApp, rolePrompted, step) {
+        if (isDefaultSmsApp && rolePrompted && step == 2) finishOnboarding()
     }
 
     AppScaffold(
@@ -101,7 +105,7 @@ fun ConsentOnboardingScreen(
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .verticalScroll(rememberScrollState())
+                    .verticalScroll(onboardingScrollState)
                     .padding(horizontal = Spacing.xl, vertical = Spacing.lg),
                 verticalArrangement = Arrangement.spacedBy(Spacing.lg),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -119,13 +123,11 @@ fun ConsentOnboardingScreen(
                     )
                     2 -> DefaultSmsStep(
                         isDefaultSmsApp = isDefaultSmsApp,
-                        onSetDefaultSms = onSetDefaultSms
-                    )
-                    else -> ProStep(
-                        entitlementState = entitlementState,
-                        trialDaysRemaining = trialDaysRemaining,
-                        trialLabel = trialLabel,
-                        trialStartError = trialStartError
+                        rolePrompted = rolePrompted,
+                        onSetDefaultSms = {
+                            rolePrompted = true
+                            onSetDefaultSms()
+                        }
                     )
                 }
             }
@@ -141,92 +143,16 @@ fun ConsentOnboardingScreen(
                         .padding(horizontal = Spacing.xl, vertical = Spacing.md),
                     verticalArrangement = Arrangement.spacedBy(Spacing.sm)
                 ) {
-                    if (step < 3) {
+                    if (step < 2) {
                         PrimaryButton(
                             text = "Continue",
-                            onClick = { step++ },
-                            enabled = step != 2 || isDefaultSmsApp
+                            onClick = { step++ }
                         )
                     } else {
                         PrimaryButton(
-                            text = when {
-                                entitlementState == EntitlementState.PRO ||
-                                    entitlementState == EntitlementState.TRIAL_ACTIVE -> "Open app"
-                                trialStartInFlight -> "Starting Pro trial..."
-                                else -> "Start 14-day free trial"
-                            },
-                            onClick = {
-                                scope.launch {
-                                    trialStartError = null
-                                    if (
-                                        entitlementState != EntitlementState.PRO &&
-                                        entitlementState != EntitlementState.TRIAL_ACTIVE
-                                    ) {
-                                        trialStartInFlight = true
-                                        val started = runConsentAwareTrialStart(
-                                            applyConsent = {
-                                                applyConsentChoices(
-                                                    consent = consent,
-                                                    analyticsOn = analyticsOn,
-                                                    crashOn = crashOn
-                                                )
-                                            },
-                                            startTrial = onStartProTrial,
-                                            completeOnboarding = {
-                                                completeOnboarding(
-                                                    context = context,
-                                                    consent = consent
-                                                )
-                                            }
-                                        )
-                                        trialStartInFlight = false
-                                        if (!started) {
-                                            trialStartError =
-                                                "Could not start Pro trial. Check internet and try again, or use the app without Pro for now."
-                                            return@launch
-                                        }
-                                    } else {
-                                        applyConsentChoices(
-                                            consent = consent,
-                                            analyticsOn = analyticsOn,
-                                            crashOn = crashOn
-                                        )
-                                        completeOnboarding(
-                                            context = context,
-                                            consent = consent
-                                        )
-                                    }
-                                    AppContainer.telemetry.logCtaTap("onboarding", "start_pro_trial")
-                                    onContinueToInbox()
-                                }
-                            },
-                            enabled = !trialStartInFlight
-                        )
-                    }
-
-                    if (
-                        step == 3 &&
-                        entitlementState != EntitlementState.PRO &&
-                        entitlementState != EntitlementState.TRIAL_ACTIVE
-                    ) {
-                        SecondaryButton(
-                            text = "Use app without Pro",
-                            onClick = {
-                                scope.launch {
-                                    applyConsentChoices(
-                                        consent = consent,
-                                        analyticsOn = analyticsOn,
-                                        crashOn = crashOn
-                                    )
-                                    completeOnboarding(
-                                        context = context,
-                                        consent = consent
-                                    )
-                                    AppContainer.telemetry.logCtaTap("onboarding", "continue_basic")
-                                    onContinueBasic()
-                                }
-                            },
-                            enabled = !trialStartInFlight
+                            text = "Open inbox",
+                            onClick = finishOnboarding,
+                            enabled = isDefaultSmsApp && !completionInFlight
                         )
                     }
                 }
@@ -242,7 +168,7 @@ private fun StepProgress(step: Int) {
         verticalArrangement = Arrangement.spacedBy(Spacing.sm)
     ) {
         Text(
-            text = "Step ${step + 1} of 4",
+            text = "Step ${step + 1} of 3",
             style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             fontWeight = FontWeight.SemiBold
@@ -251,7 +177,7 @@ private fun StepProgress(step: Int) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            repeat(4) { index ->
+            repeat(3) { index ->
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -272,10 +198,6 @@ private fun StepProgress(step: Int) {
 
 @Composable
 private fun WelcomeStep() {
-    HeroIcon(
-        icon = Icons.Default.PrivacyTip,
-        modifier = Modifier.padding(top = Spacing.sm)
-    )
     Text(
         text = "Find OTPs and spot risky texts",
         style = MaterialTheme.typography.headlineMedium,
@@ -288,16 +210,7 @@ private fun WelcomeStep() {
         color = MaterialTheme.colorScheme.onSurface,
         textAlign = TextAlign.Center
     )
-    InfoCard {
-        Text(
-            text = "What you get",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold
-        )
-        SimpleBullet("OTPs are easier to find and copy.")
-        SimpleBullet("Risky links and payment requests stand out.")
-        SimpleBullet("You can report mistakes when the app gets a label wrong.")
-    }
+    OnboardingDemoSamples()
 }
 
 @Composable
@@ -336,13 +249,15 @@ private fun PrivacyStep(
             title = "Usage diagnostics",
             subtitle = "Feature usage only. Message content is not included.",
             checked = analyticsOn,
-            onCheckedChange = onAnalyticsChange
+            onCheckedChange = onAnalyticsChange,
+            testTag = "consent-analytics"
         )
         ConsentToggleRow(
             title = "Crash reports",
             subtitle = "Crash details only. Message text is not included.",
             checked = crashOn,
-            onCheckedChange = onCrashChange
+            onCheckedChange = onCrashChange,
+            testTag = "consent-crash"
         )
         SecondaryButton(
             text = "Read privacy policy",
@@ -357,6 +272,7 @@ private fun PrivacyStep(
 @Composable
 private fun DefaultSmsStep(
     isDefaultSmsApp: Boolean,
+    rolePrompted: Boolean,
     onSetDefaultSms: () -> Unit
 ) {
     Text(
@@ -379,10 +295,10 @@ private fun DefaultSmsStep(
             fontWeight = FontWeight.SemiBold
         )
         Text(
-            text = if (isDefaultSmsApp) {
-                "Done. Continue to choose how you want to start."
-            } else {
-                "Android will ask you to confirm. Come back here after you choose SMS Classifier."
+            text = when {
+                !isDefaultSmsApp -> "After you confirm SMS Classifier, setup will finish and open your inbox."
+                rolePrompted -> "Setup complete. Opening your inbox."
+                else -> "SMS Classifier is ready. Select Open inbox to continue."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -410,93 +326,7 @@ private fun DefaultSmsStep(
                 text = "Set as default SMS app",
                 onClick = onSetDefaultSms
             )
-            Text(
-                text = "Continue turns on after Android confirms this step.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
         }
-    }
-}
-
-@Composable
-private fun ProStep(
-    entitlementState: EntitlementState,
-    trialDaysRemaining: Int,
-    trialLabel: String,
-    trialStartError: String?
-) {
-    Text(
-        text = "Choose how to start",
-        style = MaterialTheme.typography.headlineSmall,
-        fontWeight = FontWeight.Bold,
-        textAlign = TextAlign.Center,
-        modifier = Modifier.fillMaxWidth()
-    )
-    Text(
-        text = "We recommend Pro protection first. It is free for $trialLabel and needs no payment method.",
-        style = MaterialTheme.typography.bodyLarge,
-        color = MaterialTheme.colorScheme.onSurface,
-        textAlign = TextAlign.Center
-    )
-    InfoCard {
-        Text(
-            text = "Pro protection",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold
-        )
-        Text(
-            text = "Pro adds cloud scam warnings. OTP purpose and sharing guidance work on-device for everyone.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        Text(
-            text = "Cloud checks send message text and sender securely to our server only when Pro classification is used.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        if (entitlementState == EntitlementState.PRO || entitlementState == EntitlementState.TRIAL_ACTIVE) {
-            Text(
-                text = when (entitlementState) {
-                    EntitlementState.PRO -> "Pro is already active on this phone."
-                    EntitlementState.TRIAL_ACTIVE -> "Trial active: $trialDaysRemaining day(s) remaining."
-                    else -> ""
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.primary,
-                fontWeight = FontWeight.SemiBold
-            )
-        }
-        trialStartError?.let { error ->
-            Text(
-                text = error,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.error
-            )
-        }
-    }
-}
-
-@Composable
-private fun SimpleBullet(text: String) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(Spacing.sm),
-        verticalAlignment = Alignment.Top
-    ) {
-        Box(
-            modifier = Modifier
-                .padding(top = 8.dp)
-                .size(6.dp)
-                .clip(RoundedCornerShape(100.dp))
-                .background(MaterialTheme.colorScheme.primary)
-        )
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.weight(1f)
-        )
     }
 }
 
@@ -505,7 +335,8 @@ private fun ConsentToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -526,7 +357,8 @@ private fun ConsentToggleRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange
+            onCheckedChange = onCheckedChange,
+            modifier = Modifier.testTag(testTag)
         )
     }
 }

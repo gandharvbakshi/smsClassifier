@@ -75,6 +75,7 @@ class ConsentManager(context: Context) {
         dataStore.edit { it[KEY_ANALYTICS] = value }
         cacheAnalytics = value
         FirebaseAnalytics.getInstance(appContext).setAnalyticsCollectionEnabled(value)
+        Telemetry.instance?.onAnalyticsConsentChanged(value)
     }
 
     suspend fun setCrashlyticsConsent(value: Boolean) {

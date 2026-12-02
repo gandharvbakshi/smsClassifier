@@ -8,6 +8,7 @@ import android.os.Build
 import android.provider.Telephony
 import android.telephony.SmsMessage
 import android.telephony.SubscriptionManager
+import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.data.AppDatabase
 import com.smsclassifier.app.data.MessageEntity
 import com.smsclassifier.app.util.AppLog
@@ -38,6 +39,7 @@ class SmsDeliverReceiver : BroadcastReceiver() {
             AppLog.w(TAG, "No messages received")
             return
         }
+        runCatching { AppContainer.telemetry.observeDefaultSmsRole() }
 
         val first = messages.first()
         val sender = first.displayOriginatingAddress ?: "UNKNOWN"

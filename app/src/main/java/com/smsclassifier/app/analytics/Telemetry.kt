@@ -1,12 +1,16 @@
 package com.smsclassifier.app.analytics
 
+import android.app.role.RoleManager
 import android.content.Context
+import android.os.Build
 import android.os.Bundle
+import android.provider.Telephony
 import com.google.firebase.analytics.FirebaseAnalytics
 import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.BuildConfig
 import java.time.Instant
 import java.time.ZoneOffset
+import java.util.UUID
 
 class Telemetry(
     private val context: Context,
@@ -63,6 +67,74 @@ class Telemetry(
 
     fun logOtpCopied(surface: String) {
         logEvent("otp_copied", mapOf("surface" to safeLabel(surface)))
+        observeDefaultSmsRole(successfulUse = true)
+    }
+
+    @Synchronized
+    internal fun replyConsentToken(): String? {
+        if (!consentManager.analyticsEnabledNow()) return null
+        return retentionPrefs.getString(KEY_REPLY_CONSENT_TOKEN, null) ?: UUID.randomUUID().toString()
+            .also { retentionPrefs.edit().putString(KEY_REPLY_CONSENT_TOKEN, it).apply() }
+    }
+
+    @Synchronized
+    internal fun logSmsReplySent(consentToken: String?) {
+        if (consentToken == null || consentToken != retentionPrefs.getString(KEY_REPLY_CONSENT_TOKEN, null)) return
+        logEvent("sms_reply_sent")
+        observeDefaultSmsRole(successfulUse = true)
+    }
+
+    internal fun onAnalyticsConsentChanged(enabled: Boolean) {
+        if (enabled) {
+            observeDefaultSmsRole()
+        } else {
+            synchronized(this) {
+                retentionPrefs.edit().remove(KEY_REPLY_CONSENT_TOKEN).apply()
+            }
+        }
+    }
+
+    fun observeDefaultSmsRole() = observeDefaultSmsRole(successfulUse = false)
+
+    private fun observeDefaultSmsRole(successfulUse: Boolean) {
+        if (!consentManager.analyticsEnabledNow()) return
+        runCatching {
+            val held = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                context.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_SMS) == true
+            } else {
+                Telephony.Sms.getDefaultSmsPackage(context) == context.packageName
+            }
+            if (held) observeDefaultSmsHeld(successfulUse)
+        }
+    }
+
+    @Synchronized
+    private fun observeDefaultSmsHeld(successfulUse: Boolean = false) {
+        if (!consentManager.analyticsEnabledNow()) return
+        val now = System.currentTimeMillis()
+        val firstHeldAt = retentionPrefs.getLong(KEY_FIRST_DEFAULT_SMS_HELD_AT_MS, 0)
+            .takeIf { retentionPrefs.contains(KEY_FIRST_DEFAULT_SMS_HELD_AT_MS) }
+        when (DefaultSmsRetentionPolicy.eventName(
+            firstHeldAt,
+            now,
+            retentionPrefs.getBoolean(KEY_DEFAULT_SMS_HELD_WEEK_TWO_LOGGED, false)
+        )) {
+            DefaultSmsRetentionPolicy.FIRST_OBSERVED -> {
+                logEvent(DefaultSmsRetentionPolicy.FIRST_OBSERVED)
+                retentionPrefs.edit().putLong(KEY_FIRST_DEFAULT_SMS_HELD_AT_MS, now).apply()
+            }
+            DefaultSmsRetentionPolicy.HELD_WEEK_TWO -> {
+                logEvent(DefaultSmsRetentionPolicy.HELD_WEEK_TWO)
+                retentionPrefs.edit().putBoolean(KEY_DEFAULT_SMS_HELD_WEEK_TWO_LOGGED, true).apply()
+            }
+        }
+        if (successfulUse &&
+            DefaultSmsRetentionPolicy.isWeekTwo(firstHeldAt, now) &&
+            !retentionPrefs.getBoolean(KEY_DEFAULT_SMS_VALUE_WEEK_TWO_LOGGED, false)
+        ) {
+            logEvent("default_sms_value_w2")
+            retentionPrefs.edit().putBoolean(KEY_DEFAULT_SMS_VALUE_WEEK_TWO_LOGGED, true).apply()
+        }
     }
 
     fun logBeginCheckout(sku: String) {
@@ -194,6 +266,7 @@ class Telemetry(
      */
     fun onMainActivityResume(defaultSmsNow: Boolean) {
         maybeLogRetentionMilestone()
+        if (defaultSmsNow) runCatching { observeDefaultSmsHeld() }
         if (!consentManager.analyticsEnabledNow()) return
         val now = System.currentTimeMillis()
         val firstOpen = launchPrefs.getLong("first_open_at_ms", now)
@@ -337,6 +410,10 @@ class Telemetry(
     companion object {
         private const val KEY_FIRST_OPEN_AT_MS = "first_open_at_ms"
         private const val KEY_RETENTION_FIRST_OBSERVED_LAUNCH_AT_MS = "first_observed_launch_at_ms"
+        private const val KEY_FIRST_DEFAULT_SMS_HELD_AT_MS = "first_default_sms_held_at_ms"
+        private const val KEY_DEFAULT_SMS_HELD_WEEK_TWO_LOGGED = "default_sms_held_w2_logged"
+        private const val KEY_DEFAULT_SMS_VALUE_WEEK_TWO_LOGGED = "default_sms_value_w2_logged"
+        private const val KEY_REPLY_CONSENT_TOKEN = "reply_consent_token"
 
         @JvmField
         var instance: Telemetry? = null

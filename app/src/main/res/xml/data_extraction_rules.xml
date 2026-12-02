@@ -4,11 +4,13 @@
         <exclude domain="database" path="sms_classifier.db" />
         <exclude domain="sharedpref" path="telemetry_launch.xml" />
         <exclude domain="sharedpref" path="retention_milestones.xml" />
+        <exclude domain="sharedpref" path="sms_send_callbacks.xml" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="database" path="sms_classifier.db" />
         <exclude domain="sharedpref" path="telemetry_launch.xml" />
         <exclude domain="sharedpref" path="retention_milestones.xml" />
+        <exclude domain="sharedpref" path="sms_send_callbacks.xml" />
     </device-transfer>
 </data-extraction-rules>
 

@@ -100,6 +100,7 @@ import com.smsclassifier.app.ui.viewmodel.ThreadViewModel
 import com.smsclassifier.app.ui.viewmodel.ComposeViewModel
 import com.smsclassifier.app.ui.viewmodel.OtpInboxViewModel
 import com.smsclassifier.app.util.NotificationHelper
+import com.smsclassifier.app.util.NotificationNavigationPolicy
 import com.smsclassifier.app.util.ReplyPolicy
 import com.smsclassifier.app.util.ThreadUtils
 import com.smsclassifier.app.util.CrashlyticsBootstrap
@@ -270,9 +271,14 @@ class MainActivity : ComponentActivity() {
                     val shouldOpenThread = incomingIntent?.getBooleanExtra("openThread", false) == true
                     val openMessageId = incomingIntent?.getLongExtra("messageId", -1L)
                     val shouldOpenDetail = incomingIntent?.getBooleanExtra("openDetail", false) == true
+                    // NavHost installs its graph after the first composition. Keep the
+                    // pending intent until a real destination exists and onboarding ends.
+                    // Key effects on this boolean, not the entry that navigation changes.
+                    val navigationReady = backStackEntry != null && !needsConsent &&
+                        currentRoute != "consent_onboarding"
 
-                    LaunchedEffect(incomingIntent, needsConsent) {
-                        if (needsConsent || incomingIntent?.action != NotificationHelper.ACTION_REPLY) {
+                    LaunchedEffect(incomingIntent, navigationReady) {
+                        if (!navigationReady || incomingIntent?.action != NotificationHelper.ACTION_REPLY) {
                             return@LaunchedEffect
                         }
                         val id = incomingIntent.getLongExtra(NotificationHelper.EXTRA_REPLY_MESSAGE_ID, -1L)
@@ -295,20 +301,41 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    LaunchedEffect(composePhone, composeMessage) {
-                        if (composePhone != null || composeMessage != null) {
+                    LaunchedEffect(incomingIntent, navigationReady) {
+                        if (!navigationReady || incomingIntent?.action != NotificationHelper.ACTION_OPEN_MESSAGE) {
+                            return@LaunchedEffect
+                        }
+                        val id = incomingIntent.getLongExtra(NotificationHelper.EXTRA_OPEN_MESSAGE_ID, -1L)
+                        if (id <= 0L) return@LaunchedEffect
+                        // Resolve on tap, rather than capturing pre-classification risk in the notification.
+                        val message = database.messageDao().getById(id)
+                        incomingIntent.removeExtra(NotificationHelper.EXTRA_OPEN_MESSAGE_ID)
+                        if (message == null) return@LaunchedEffect
+                        if (NotificationNavigationPolicy.opensConversation(message)) {
+                            navController.openReplyThread(message, focusComposer = false)
+                        } else {
+                            val current = navController.currentBackStackEntry
+                            if (current?.destination?.route != DETAIL_ROUTE || current.arguments?.getLong("messageId") != id) {
+                                navController.navigate("detail/$id")
+                            }
+                        }
+                        AppContainer.telemetry.logMessageOpen("notification")
+                    }
+
+                    LaunchedEffect(composePhone, composeMessage, navigationReady) {
+                        if (navigationReady && (composePhone != null || composeMessage != null)) {
                             navController.navigate("compose")
                         }
                     }
 
-                    LaunchedEffect(openThreadId, shouldOpenThread) {
-                        if (shouldOpenThread && openThreadId != -1L) {
+                    LaunchedEffect(openThreadId, shouldOpenThread, navigationReady) {
+                        if (navigationReady && shouldOpenThread && openThreadId != -1L) {
                             navController.navigate("thread/$openThreadId")
                         }
                     }
 
-                    LaunchedEffect(openMessageId, shouldOpenDetail) {
-                        if (shouldOpenDetail && openMessageId != -1L) {
+                    LaunchedEffect(openMessageId, shouldOpenDetail, navigationReady) {
+                        if (navigationReady && shouldOpenDetail && openMessageId != -1L) {
                             navController.navigate("detail/$openMessageId")
                         }
                     }
@@ -332,15 +359,6 @@ class MainActivity : ComponentActivity() {
                             ConsentOnboardingScreen(
                                 isDefaultSmsApp = isDefaultSmsApp,
                                 onContinueBasic = {
-                                    needsConsent = false
-                                    navController.navigate("inbox") {
-                                        popUpTo("consent_onboarding") { inclusive = true }
-                                    }
-                                },
-                                onStartProTrial = {
-                                    AppContainer.entitlementManager.startTrialIfAvailableRemote()
-                                },
-                                onContinueToInbox = {
                                     needsConsent = false
                                     navController.navigate("inbox") {
                                         popUpTo("consent_onboarding") { inclusive = true }
@@ -384,11 +402,14 @@ class MainActivity : ComponentActivity() {
                             val savedState = backStackEntry.savedStateHandle
                             val replyRecipient by savedState.getStateFlow<String?>(REPLY_RECIPIENT, null).collectAsState()
                             val focusReply by savedState.getStateFlow(FOCUS_REPLY, false).collectAsState()
+                            val showReplyComposer by savedState.getStateFlow(SHOW_REPLY_COMPOSER, false).collectAsState()
                             ThreadScreen(
                                 threadId = threadId,
                                 viewModel = viewModel,
                                 replyRecipient = replyRecipient,
                                 focusReply = focusReply,
+                                showReplyComposer = showReplyComposer,
+                                onReplyComposerShown = { savedState[SHOW_REPLY_COMPOSER] = false },
                                 onReplyFocused = { savedState[FOCUS_REPLY] = false },
                                 drafts = replyDrafts,
                                 onBack = { navController.popBackStack() },
@@ -630,7 +651,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        if (AppContainer.consentManager.onboardingSeenNow()) {
+        // A saved notification can outlive the default role. Open its local message
+        // first; the inbox still offers the role if the user wants to switch back.
+        val opensNotification = intent.action == NotificationHelper.ACTION_OPEN_MESSAGE ||
+            intent.action == NotificationHelper.ACTION_REPLY
+        if (!opensNotification && AppContainer.consentManager.onboardingSeenNow()) {
             startDefaultSmsAndPermissionFlow()
         }
     }
@@ -666,7 +691,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun NavController.openReplyThread(message: MessageEntity) {
+    private fun NavController.openReplyThread(message: MessageEntity, focusComposer: Boolean = true) {
         val recipient = ReplyPolicy.recipient(message.sender) ?: return
         val threadId = message.threadId.takeIf { it != 0L } ?: ThreadUtils.calculateThreadId(recipient)
         val current = currentBackStackEntry
@@ -683,7 +708,8 @@ class MainActivity : ComponentActivity() {
         }
         currentBackStackEntry?.savedStateHandle?.apply {
             set(REPLY_RECIPIENT, recipient)
-            set(FOCUS_REPLY, true)
+            set(SHOW_REPLY_COMPOSER, true)
+            set(FOCUS_REPLY, focusComposer)
         }
     }
     
@@ -929,6 +955,7 @@ class MainActivity : ComponentActivity() {
         private const val REPLY_WARNING = "replyWarning"
         private const val REPLY_RECIPIENT = "replyRecipient"
         private const val FOCUS_REPLY = "focusReply"
+        private const val SHOW_REPLY_COMPOSER = "showReplyComposer"
         private const val REQUEST_DEFAULT_SMS = 1001
         private const val REQUEST_NOTIFICATION_PERMISSION = 1002
         private const val REQUEST_SMS_PERMISSIONS = 1003

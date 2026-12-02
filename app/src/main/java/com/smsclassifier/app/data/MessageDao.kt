@@ -138,6 +138,9 @@ interface MessageDao {
     @Query("UPDATE messages SET type = 5, status = :status WHERE id = :id")
     suspend fun markSendFailed(id: Long, status: Int)
 
+    @Query("SELECT EXISTS(SELECT 1 FROM messages WHERE threadId = :threadId AND type = 1)")
+    suspend fun hasIncomingMessage(threadId: Long): Boolean
+
     @Query("""
         DELETE FROM messages WHERE id = :id AND threadId = :threadId AND sender = :sender
           AND body = :body AND ts = :ts AND type = :type AND sourceProviderId IS :providerId

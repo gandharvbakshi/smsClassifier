@@ -1,15 +1,17 @@
 package com.smsclassifier.app.service
 
+import android.app.Activity
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
+import android.net.Uri
 import android.os.IBinder
 import android.provider.Telephony
 import android.telephony.SmsManager
+import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.data.AppDatabase
 import com.smsclassifier.app.data.MessageEntity
 import com.smsclassifier.app.util.AppLog
@@ -18,10 +20,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.util.UUID
 
 class SmsSendService : Service() {
     private val scope = CoroutineScope(Dispatchers.IO)
-    
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         try {
             val address = intent?.getStringExtra(EXTRA_PHONE_NUMBER)
@@ -32,8 +35,8 @@ class SmsSendService : Service() {
             if (!address.isNullOrBlank() && !message.isNullOrBlank()) {
                 val smsManager = SmsManager.getDefault()
                 val timestamp = System.currentTimeMillis()
-                val threadId = intent?.getLongExtra(EXTRA_LOCAL_THREAD_ID, -1L)
-                    ?.takeIf { it >= 0L } ?: ThreadUtils.calculateThreadId(address)
+                val localThreadId = intent?.getLongExtra(EXTRA_LOCAL_THREAD_ID, -1L)?.takeIf { it >= 0L }
+                val threadId = localThreadId ?: ThreadUtils.calculateThreadId(address)
                 
                 // Create sent message entity
                 val sentMessage = MessageEntity(
@@ -60,46 +63,66 @@ class SmsSendService : Service() {
                 
                 // Save to database first (synchronously to get message ID)
                 var messageId: Long = -1
+                var replyConsentToken: String? = null
                 try {
-                    val database = AppDatabase.getDatabase(applicationContext)
-                    messageId = runBlocking { database.messageDao().insert(sentMessage) }
+                    val dao = AppDatabase.getDatabase(applicationContext).messageDao()
+                    messageId = runBlocking(Dispatchers.IO) { dao.insert(sentMessage) }
                     AppLog.d(TAG, "Saved sent message to database with id=$messageId")
+                    if (localThreadId != null && intent?.action == null) {
+                        replyConsentToken = runCatching {
+                            AppContainer.telemetry.replyConsentToken()?.takeIf {
+                                runBlocking(Dispatchers.IO) { dao.hasIncomingMessage(threadId) }
+                            }
+                        }.getOrNull()
+                    }
                 } catch (e: Exception) {
                     AppLog.e(TAG, "Failed to save sent message", e)
                 }
                 
-                // Register receiver for delivery status
-                val sentIntent = PendingIntent.getBroadcast(
-                    this,
-                    address.hashCode(),
-                    Intent(ACTION_SMS_SENT).apply {
-                        putExtra(EXTRA_MESSAGE_ID, messageId)
-                        putExtra(EXTRA_ADDRESS, address)
-                    },
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                
-                val deliveredIntent = PendingIntent.getBroadcast(
-                    this,
-                    address.hashCode() + 1,
-                    Intent(ACTION_SMS_DELIVERED).apply {
-                        putExtra(EXTRA_MESSAGE_ID, messageId)
-                        putExtra(EXTRA_ADDRESS, address)
-                    },
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                
-                smsManager.sendTextMessage(address, null, message, sentIntent, deliveredIntent)
-                AppLog.d(TAG, "Sent SMS to $address")
+                val sendId = UUID.randomUUID().toString()
+                try {
+                    val parts = smsManager.divideMessage(message)
+                    val sent = ArrayList<PendingIntent>(parts.size)
+                    val delivered = ArrayList<PendingIntent>(parts.size)
+                    for (part in parts.indices) {
+                        sent += SmsSentReceiver.callback(this, sendId, messageId, part, parts.size, replyConsentToken)
+                        delivered += PendingIntent.getBroadcast(
+                            this,
+                            0,
+                            Intent(this, SmsDeliveredReceiver::class.java).apply {
+                                action = ACTION_SMS_DELIVERED
+                                data = Uri.fromParts("sms-send", "$sendId/$part", null)
+                            },
+                            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                    }
+                    if (replyConsentToken != null) {
+                        runCatching { SmsSendCallbackStore.start(this, sendId, timestamp) }
+                    }
+                    if (parts.size == 1) {
+                        smsManager.sendTextMessage(address, null, parts.single(), sent.single(), delivered.single())
+                    } else {
+                        smsManager.sendMultipartTextMessage(address, null, parts, sent, delivered)
+                    }
+                } catch (e: Exception) {
+                    if (replyConsentToken != null) {
+                        runCatching { SmsSendCallbackStore.cancel(this, sendId) }
+                    }
+                    if (messageId > 0) {
+                        runBlocking(Dispatchers.IO) {
+                            AppDatabase.getDatabase(applicationContext).messageDao()
+                                .markSendFailed(messageId, SmsManager.RESULT_ERROR_GENERIC_FAILURE)
+                        }
+                    }
+                    throw e
+                }
 
-                // Persist to system Telephony provider so other apps see the conversation
+                // Persist to system Telephony provider so other apps see the conversation.
                 val providerId = writeSentToSystemSmsProvider(applicationContext, address, message, timestamp)
-
                 if (messageId > 0) {
                     scope.launch {
                         try {
-                            val database = AppDatabase.getDatabase(applicationContext)
-                            database.messageDao().markSent(messageId, providerId)
+                            AppDatabase.getDatabase(applicationContext).messageDao().markSent(messageId, providerId)
                         } catch (e: Exception) {
                             AppLog.e(TAG, "Failed to update sent message status", e)
                         }
@@ -162,42 +185,78 @@ class SmsSendService : Service() {
         const val ACTION_SMS_DELIVERED = "com.smsclassifier.app.SMS_DELIVERED"
         const val EXTRA_MESSAGE_ID = "message_id"
         const val EXTRA_LOCAL_THREAD_ID = "local_thread_id"
-        const val EXTRA_ADDRESS = "address"
+        internal const val EXTRA_SEND_ID = "send_id"
+        internal const val EXTRA_PART_INDEX = "part_index"
+        internal const val EXTRA_PART_COUNT = "part_count"
+        internal const val EXTRA_REPLY_CONSENT_TOKEN = "reply_consent_token"
     }
 }
 
 // Broadcast receivers for SMS send status
 class SmsSentReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        when (resultCode) {
-            android.app.Activity.RESULT_OK -> {
-                AppLog.d(TAG, "SMS sent successfully")
-            }
-            else -> {
-                AppLog.w(TAG, "SMS send failed with code: $resultCode")
-                // Update message status to failed
-                val messageId = intent.getLongExtra(SmsSendService.EXTRA_MESSAGE_ID, -1)
-                if (messageId > 0) {
-                    CoroutineScope(Dispatchers.IO).launch {
-                        try {
-                            val database = AppDatabase.getDatabase(context)
-                            database.messageDao().markSendFailed(messageId, resultCode)
-                        } catch (e: Exception) {
-                            AppLog.e(TAG, "Failed to update message status", e)
+        if (intent.action != SmsSendService.ACTION_SMS_SENT) return
+        val sendId = intent.getStringExtra(SmsSendService.EXTRA_SEND_ID) ?: return
+        val messageId = intent.getLongExtra(SmsSendService.EXTRA_MESSAGE_ID, -1)
+        val part = intent.getIntExtra(SmsSendService.EXTRA_PART_INDEX, -1)
+        val partCount = intent.getIntExtra(SmsSendService.EXTRA_PART_COUNT, 0)
+        val replyConsentToken = intent.getStringExtra(SmsSendService.EXTRA_REPLY_CONSENT_TOKEN)
+        val sendResult = resultCode
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                runCatching {
+                    if (messageId > 0) AppContainer.telemetry.observeDefaultSmsRole()
+                    if (replyConsentToken != null) {
+                        val outcome = SmsSendCallbackStore.record(
+                            context, sendId, part, partCount, sendResult == Activity.RESULT_OK
+                        )
+                        if (outcome == SmsSendOutcome.SENT) {
+                            AppContainer.telemetry.logSmsReplySent(replyConsentToken)
                         }
                     }
                 }
+                if (sendResult != Activity.RESULT_OK && messageId > 0) {
+                    AppDatabase.getDatabase(context).messageDao().markSendFailed(messageId, sendResult)
+                }
+            } catch (e: Exception) {
+                AppLog.e(TAG, "Failed to handle SMS send result", e)
+            } finally {
+                pending.finish()
             }
         }
     }
     
     companion object {
         private const val TAG = "SmsSentReceiver"
+
+        internal fun callback(
+            context: Context,
+            sendId: String,
+            messageId: Long,
+            part: Int,
+            partCount: Int,
+            replyConsentToken: String?
+        ): PendingIntent = PendingIntent.getBroadcast(
+            context,
+            0,
+            Intent(context, SmsSentReceiver::class.java).apply {
+                action = SmsSendService.ACTION_SMS_SENT
+                data = Uri.fromParts("sms-send", "$sendId/$part", null)
+                putExtra(SmsSendService.EXTRA_SEND_ID, sendId)
+                putExtra(SmsSendService.EXTRA_MESSAGE_ID, messageId)
+                putExtra(SmsSendService.EXTRA_PART_INDEX, part)
+                putExtra(SmsSendService.EXTRA_PART_COUNT, partCount)
+                putExtra(SmsSendService.EXTRA_REPLY_CONSENT_TOKEN, replyConsentToken)
+            },
+            PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE
+        )
     }
 }
 
 class SmsDeliveredReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != SmsSendService.ACTION_SMS_DELIVERED) return
         when (resultCode) {
             android.app.Activity.RESULT_OK -> {
                 AppLog.d(TAG, "SMS delivered")

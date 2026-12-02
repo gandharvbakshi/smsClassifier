@@ -19,6 +19,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -46,6 +47,8 @@ fun ThreadScreen(
     drafts: ReplyDraftsViewModel,
     replyRecipient: String? = null,
     focusReply: Boolean = false,
+    showReplyComposer: Boolean = false,
+    onReplyComposerShown: () -> Unit = {},
     onReplyFocused: () -> Unit = {},
     onMessageClick: (Long) -> Unit = {},
     modifier: Modifier = Modifier
@@ -64,10 +67,17 @@ fun ThreadScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val replySnackbar = remember { SnackbarHostState() }
+    var composerAttached by remember(recipient) { mutableStateOf(false) }
 
-    LaunchedEffect(focusReply, recipient, selection.active) {
-        if (focusReply && recipient != null && !selection.active) {
-            withFrameNanos { }
+    LaunchedEffect(showReplyComposer, selection.busy) {
+        if (showReplyComposer && !selection.busy) {
+            selection.clear()
+            onReplyComposerShown()
+        }
+    }
+
+    LaunchedEffect(focusReply, recipient, selection.active, composerAttached) {
+        if (focusReply && recipient != null && !selection.active && composerAttached) {
             focusRequester.requestFocus()
             keyboard?.show()
             onReplyFocused()
@@ -180,6 +190,7 @@ fun ThreadScreen(
                     text = messageText,
                     onTextChange = { drafts.update(recipient, it) },
                     focusRequester = focusRequester,
+                    onAttachmentChanged = { composerAttached = it },
                     onSend = {
                         if (viewModel.sendMessage(context, threadId, recipient, messageText)) {
                             drafts.update(recipient, "")
@@ -234,8 +245,12 @@ private fun ThreadInputBar(
     text: String,
     onTextChange: (String) -> Unit,
     focusRequester: FocusRequester,
+    onAttachmentChanged: (Boolean) -> Unit,
     onSend: () -> Unit
 ) {
+    DisposableEffect(Unit) {
+        onDispose { onAttachmentChanged(false) }
+    }
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 4.dp
@@ -273,6 +288,7 @@ private fun ThreadInputBar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .focusRequester(focusRequester)
+                            .onGloballyPositioned { onAttachmentChanged(true) }
                             .semantics { contentDescription = "Message" },
                         maxLines = 5
                     )

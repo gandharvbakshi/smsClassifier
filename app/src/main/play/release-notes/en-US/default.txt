@@ -1,3 +1,4 @@
-v1.2.32 - Reply and delete multiple messages
-- Reply directly to phone numbers from conversations, message details, and notifications.
-- Select multiple messages or conversations and confirm before deleting them.
+v1.2.33 - Try SMS Classifier before switching
+- Copy a sample OTP and explore a scam warning before choosing your default SMS app.
+- Go straight to your inbox after you switch. You can try Pro after your first message is classified.
+- Tap a personal text notification to open the conversation, or tap Reply to start typing. OTPs and risky texts still open with their details.
