@@ -19,6 +19,7 @@ import com.smsclassifier.app.MainActivity
 import com.smsclassifier.app.R
 import com.smsclassifier.app.classification.HeuristicOtpClassifier
 import com.smsclassifier.app.data.AppDatabase
+import com.smsclassifier.app.data.MessageEntity
 import com.smsclassifier.app.data.NotificationDebugLogEntity
 import com.smsclassifier.app.data.SettingsRepository
 import com.smsclassifier.app.util.ClassificationUtils.extractOtpForCopy
@@ -37,6 +38,10 @@ object NotificationHelper {
     private const val CHANNEL_ID_OTP = "sms_otp_notifications"
     private const val CHANNEL_NAME_OTP = "OTP Notifications"
     private const val NOTIFICATION_GROUP = "sms_group"
+    private const val EXTRA_CAUTION = "smsclassifier.caution"
+    private val escalated = object : LinkedHashMap<Long, Boolean>(64, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Boolean>?) = size > 256
+    }
     const val ACTION_REPLY = "com.smsclassifier.app.action.REPLY"
     const val EXTRA_REPLY_MESSAGE_ID = "replyMessageId"
     const val ACTION_OPEN_MESSAGE = "com.smsclassifier.app.action.OPEN_MESSAGE"
@@ -95,9 +100,16 @@ object NotificationHelper {
             return
         }
 
+        val muted = runCatching { InboxPrefs.muted(context, sender) }.getOrDefault(false)
+        val plan = ArrivalRisk.plan(body, muted)
+        if (!plan.notify) {
+            AppLog.d("NotificationHelper", "Notification suppressed")
+            return
+        }
+
         val heuristic = HeuristicOtpClassifier.classify(body, sender)
-        val otpCode = extractOtpForCopy(body, sender, null)
-        val channelId = if (otpCode != null) CHANNEL_ID_OTP else CHANNEL_ID_DEFAULT
+        val otpCode = if (plan.quickActions) extractOtpForCopy(body, sender, null) else null
+        val channelId = if (otpCode != null && plan.reason == null) CHANNEL_ID_OTP else CHANNEL_ID_DEFAULT
         val otpPresentation = otpCode?.let {
             OtpIntentResolver.resolve(
                 otpIntent = heuristic.suggestedIntent,
@@ -114,7 +126,7 @@ object NotificationHelper {
             }
         }
 
-        AppLog.d("NotificationHelper", "Showing notification for message $messageId from $sender (otp=${otpCode != null})")
+        AppLog.d("NotificationHelper", "Showing notification for message $messageId")
 
         // Show immediately with raw sender, then update with contact name if found.
         renderNotification(
@@ -126,33 +138,86 @@ object NotificationHelper {
             threadId = threadId,
             otpCode = otpCode,
             channelId = channelId,
-            otpPresentation = otpPresentation
+            otpPresentation = otpPresentation,
+            riskReason = plan.reason,
+            allowQuickActions = plan.quickActions,
+            silentUpdate = false
         )
 
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val contactName = ContactHelper.getContactName(context, sender)
-                if (!contactName.isNullOrBlank() && contactName != sender) {
-                    renderNotification(
-                        context = context,
-                        messageId = messageId,
-                        displayName = contactName,
-                        sender = sender,
-                        body = body,
-                        threadId = threadId,
-                        otpCode = otpCode,
-                        channelId = channelId,
-                        otpPresentation = otpPresentation
+                if (contactName.isNullOrBlank() || contactName == sender) return@launch
+                if (!ArrivalRisk.mayUpdatePostedAlert(isAlertPosted(context, messageId))) return@launch
+                val latest = runCatching {
+                    AppDatabase.getDatabase(context.applicationContext).messageDao().getById(messageId)
+                }.getOrNull()
+                val latestBody = latest?.body ?: body
+                val caution = latest != null && ClassificationUtils.requiresCaution(latest)
+                val reason = ArrivalRisk.reason(latestBody)
+                    ?: if (caution) firstStoredReason(latest?.reasonsJson) ?: ArrivalRisk.CAUTION_TEXT else null
+                val quick = reason == null && !caution
+                val latestSender = latest?.sender ?: sender
+                val latestOtp = if (quick) extractOtpForCopy(latestBody, latestSender, latest?.isOtp) else null
+                val latestChannel = if (latestOtp != null && reason == null) CHANNEL_ID_OTP else CHANNEL_ID_DEFAULT
+                val presentation = latestOtp?.let {
+                    OtpIntentResolver.resolve(
+                        otpIntent = latest?.otpIntent ?: heuristic.suggestedIntent,
+                        sender = latestSender,
+                        body = latestBody
                     )
                 }
-            } catch (e: Exception) {
-                AppLog.w("NotificationHelper", "Failed to load contact name for notification", e)
+                renderNotification(
+                    context = context,
+                    messageId = messageId,
+                    displayName = contactName,
+                    sender = latestSender,
+                    body = latestBody,
+                    threadId = latest?.threadId ?: threadId,
+                    otpCode = latestOtp,
+                    channelId = latestChannel,
+                    otpPresentation = presentation,
+                    riskReason = reason,
+                    allowQuickActions = quick,
+                    silentUpdate = true
+                )
+            } catch (_: Exception) {
+                AppLog.w("NotificationHelper", "Failed to load contact name for notification")
             }
         }
 
         showSummaryNotification(context, channelId)
     }
 
+    suspend fun escalateActiveAlert(context: Context, message: MessageEntity) {
+        val reason = ArrivalRisk.reason(message.body)
+            ?: if (ClassificationUtils.requiresCaution(message)) {
+                firstStoredReason(message.reasonsJson) ?: ArrivalRisk.CAUTION_TEXT
+            } else {
+                return
+            }
+        if (!ArrivalRisk.mayUpdatePostedAlert(isAlertPosted(context, message.id))) return
+        createNotificationChannel(context)
+        val contactName = runCatching { ContactHelper.getContactName(context, message.sender) }.getOrNull()
+        val displayName = contactName?.takeIf { it.isNotBlank() && it != message.sender }
+            ?: SenderNameResolver.resolve(message.sender)
+        renderNotification(
+            context = context,
+            messageId = message.id,
+            displayName = displayName,
+            sender = message.sender,
+            body = message.body,
+            threadId = message.threadId,
+            otpCode = null,
+            channelId = CHANNEL_ID_DEFAULT,
+            otpPresentation = null,
+            riskReason = reason,
+            allowQuickActions = false,
+            silentUpdate = true
+        )
+    }
+
+    @Synchronized
     private fun renderNotification(
         context: Context,
         messageId: Long,
@@ -162,7 +227,10 @@ object NotificationHelper {
         threadId: Long,
         otpCode: String?,
         channelId: String,
-        otpPresentation: OtpIntentPresentation?
+        otpPresentation: OtpIntentPresentation?,
+        riskReason: String?,
+        allowQuickActions: Boolean,
+        silentUpdate: Boolean
     ) {
         val settingsRepository = SettingsRepository(context)
         val soundEnabled = settingsRepository.notificationSoundEnabled
@@ -181,14 +249,15 @@ object NotificationHelper {
             .setContentTitle(if (otpCode != null) "OTP from $displayName" else displayName)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .setGroup(NOTIFICATION_GROUP)
             .setShowWhen(true)
             .setAllowSystemGeneratedContextualActions(false)
 
-        if (otpCode != null) {
+        val quickCode = otpCode?.takeIf { riskReason == null && allowQuickActions }
+        if (quickCode != null) {
             val presentation = otpPresentation ?: OtpIntentResolver.resolve(
                 otpIntent = null,
                 sender = sender,
@@ -197,19 +266,19 @@ object NotificationHelper {
             val talkBackDescription = OtpIntentResolver.talkBackDescription(
                 presentation = presentation,
                 senderName = displayName,
-                code = otpCode
+                code = quickCode
             )
             val collapsed = RemoteViews(context.packageName, R.layout.notification_otp_collapsed)
             collapsed.setTextViewText(
                 R.id.notif_otp_sender,
                 "${presentation.label} from $displayName"
             )
-            collapsed.setTextViewText(R.id.notif_otp_code, otpCode)
+            collapsed.setTextViewText(R.id.notif_otp_code, quickCode)
             collapsed.setContentDescription(R.id.notif_otp_code, talkBackDescription)
 
             val expanded = RemoteViews(context.packageName, R.layout.notification_otp_expanded)
             expanded.setTextViewText(R.id.notif_otp_sender, "OTP from $displayName")
-            expanded.setTextViewText(R.id.notif_otp_code, otpCode)
+            expanded.setTextViewText(R.id.notif_otp_code, quickCode)
             expanded.setTextViewText(R.id.notif_otp_purpose, presentation.label)
             expanded.setTextViewText(R.id.notif_otp_body, body)
             expanded.setTextViewText(R.id.notif_otp_warning, presentation.safetyMessage.orEmpty())
@@ -221,13 +290,13 @@ object NotificationHelper {
 
             builder
                 .setContentTitle("${presentation.label} from $displayName")
-                .setContentText("${presentation.label}: $otpCode")
+                .setContentText("${presentation.label}: $quickCode")
                 .setCustomContentView(collapsed)
                 .setCustomBigContentView(expanded)
                 .setStyle(NotificationCompat.DecoratedCustomViewStyle())
 
             val copyOtpIntent = Intent(context, CopyOtpReceiver::class.java).apply {
-                putExtra(CopyOtpReceiver.EXTRA_OTP_CODE, otpCode)
+                putExtra(CopyOtpReceiver.EXTRA_OTP_CODE, quickCode)
                 putExtra(CopyOtpReceiver.EXTRA_NOTIFICATION_ID, messageId.toInt())
             }
             val copyOtpPendingIntent = PendingIntent.getBroadcast(
@@ -242,9 +311,18 @@ object NotificationHelper {
                 copyOtpPendingIntent
             )
         } else {
-            builder
-                .setContentText(body)
-                .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            val warning = riskReason ?: if (!allowQuickActions) ArrivalRisk.CAUTION_TEXT else null
+            val shownBody = if (warning != null) ArrivalRisk.hideLinks(body) else body
+            if (warning != null) {
+                builder
+                    .setContentTitle("Review first · $displayName")
+                    .setContentText(warning)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText("$warning\n$shownBody"))
+            } else {
+                builder
+                    .setContentText(shownBody)
+                    .setStyle(NotificationCompat.BigTextStyle().bigText(shownBody))
+            }
 
             val markReadIntent = Intent(context, MarkAsReadReceiver::class.java).apply {
                 putExtra("threadId", threadId)
@@ -255,7 +333,7 @@ object NotificationHelper {
                 markReadIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
-            if (ReplyPolicy.recipient(sender) != null) {
+            if (warning == null && allowQuickActions && ReplyPolicy.recipient(sender) != null) {
                 val replyIntent = Intent(context, MainActivity::class.java).apply {
                     action = ACTION_REPLY
                     data = Uri.parse("smsclassifier://notification/reply/$messageId")
@@ -273,11 +351,12 @@ object NotificationHelper {
             builder.addAction(android.R.drawable.ic_menu_view, "Mark as read", markReadPendingIntent)
         }
 
-        if (!soundEnabled) builder.setSilent(true)
-        if (!vibrationEnabled) builder.setVibrate(longArrayOf(0))
+        if (silentUpdate || !soundEnabled) builder.setSilent(true)
+        if (silentUpdate || !vibrationEnabled) builder.setVibrate(longArrayOf(0))
+        if (silentUpdate) builder.setOnlyAlertOnce(true)
 
         val notification = builder.build()
-        if (otpCode != null) {
+        if (quickCode != null) {
             val label = otpPresentation?.label ?: "OTP"
             notification.extras.putCharSequence(
                 NotificationCompat.EXTRA_BIG_TEXT,
@@ -285,7 +364,7 @@ object NotificationHelper {
             )
             notification.extras.putCharSequence(
                 NotificationCompat.EXTRA_TEXT,
-                "$label: $otpCode"
+                "$label: $quickCode"
             )
         }
         if (
@@ -296,6 +375,18 @@ object NotificationHelper {
             AppLog.w("NotificationHelper", "Notification permission is not granted")
             return
         }
+        val caution = riskReason != null || !allowQuickActions
+        if (silentUpdate) {
+            val current = runCatching {
+                context.getSystemService(NotificationManager::class.java)?.activeNotifications
+                    ?.firstOrNull { it.id == messageId.toInt() && it.tag == null }
+            }.getOrNull() ?: return
+            // An older contact lookup must never restore actions to an escalated notification.
+            if (!caution && (escalated[messageId] == true ||
+                    current.notification.extras.getBoolean(EXTRA_CAUTION))) return
+        } else escalated.remove(messageId)
+        if (caution) escalated[messageId] = true
+        notification.extras.putBoolean(EXTRA_CAUTION, caution)
         NotificationManagerCompat.from(context).notify(messageId.toInt(), notification)
         if (BuildConfig.DEBUG) {
             captureDebugSnapshot(
@@ -400,5 +491,25 @@ object NotificationHelper {
 
     fun cancelAllNotifications(context: Context) {
         NotificationManagerCompat.from(context).cancelAll()
+    }
+
+    private fun isAlertPosted(context: Context, messageId: Long): Boolean {
+        return runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return@runCatching false
+            manager.activeNotifications.any { it.id == messageId.toInt() }
+        }.getOrDefault(false)
+    }
+
+    private fun firstStoredReason(reasonsJson: String?): String? {
+        if (reasonsJson.isNullOrBlank()) return null
+        return Regex("\"([^\"\\\\]+)\"")
+            .findAll(reasonsJson)
+            .map { it.groupValues[1] }
+            .firstOrNull { reason ->
+                val text = reason.lowercase()
+                !text.startsWith("classification error") &&
+                    "cloud check" !in text &&
+                    "on-device classification" !in text
+            }
     }
 }

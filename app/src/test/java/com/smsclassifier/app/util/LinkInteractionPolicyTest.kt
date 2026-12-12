@@ -85,7 +85,7 @@ class LinkInteractionPolicyTest {
     }
 
     @Test
-    fun preservesLegacyNullVerdictBehavior() {
-        assertTrue(LinkInteractionPolicy.isAllowed(false, null, "Open example.com"))
+    fun blocksLinksWithoutRecordedVerdicts() {
+        assertFalse(LinkInteractionPolicy.isAllowed(false, null, "Open example.com"))
     }
 }

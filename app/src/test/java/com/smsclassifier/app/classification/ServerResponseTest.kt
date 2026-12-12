@@ -7,6 +7,12 @@ import org.junit.Test
 
 class ServerResponseTest {
     @Test
+    fun missingScoreIsNotAZeroRiskResult() {
+        val response = Json.decodeFromString<ServerResponse>("""{"isPhishing":false,"isOtp":true}""")
+        org.junit.Assert.assertNull(response.phishScore)
+    }
+
+    @Test
     fun decodesLinkReputationVerdicts() {
         val response = Json.decodeFromString<ServerResponse>(
             """

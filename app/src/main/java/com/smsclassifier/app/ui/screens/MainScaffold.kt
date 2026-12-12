@@ -2,7 +2,7 @@ package com.smsclassifier.app.ui.screens
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Inbox
-import androidx.compose.material.icons.filled.Pin
+import androidx.compose.material.icons.filled.Event
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
@@ -25,9 +25,9 @@ private data class TopLevelDestination(
 )
 
 private val TopLevelDestinations = listOf(
-    TopLevelDestination("inbox", "Inbox", Icons.Default.Inbox),
-    TopLevelDestination("otp", "OTPs", Icons.Default.Pin),
-    TopLevelDestination("flagged", "Scam alerts", Icons.Default.Warning),
+    TopLevelDestination("inbox", "Messages", Icons.Default.Inbox),
+    TopLevelDestination("upcoming", "Upcoming", Icons.Default.Event),
+    TopLevelDestination("flagged", "Protection", Icons.Default.Warning),
     TopLevelDestination("settings", "Settings", Icons.Default.Settings)
 )
 

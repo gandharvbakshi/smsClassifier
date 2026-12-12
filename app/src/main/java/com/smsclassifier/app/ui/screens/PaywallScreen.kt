@@ -127,7 +127,7 @@ fun PaywallScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Pro adds cloud scam warnings and risk analysis. OTP purpose and sharing guidance already work on-device for everyone.",
+                text = "Pro adds cloud checks for suspicious texts and links. Inbox folders, local scam warnings, OTPs and basic reminders stay free.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -197,7 +197,7 @@ fun PaywallScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Text(
-                    text = "No payment method required. You will not be charged during the trial, and you can cancel anytime in Play Store.",
+                    text = "No payment method required. The trial ends automatically. Only a separate subscription renews through Google Play.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )

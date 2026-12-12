@@ -116,14 +116,12 @@ class SmsImportWorker(
                 val type = cursor.getIntOrDefault(typeIdx, Telephony.Sms.MESSAGE_TYPE_INBOX)
 
                 if (body.isBlank()) continue
-                if (dao.countBySourceProviderId(providerId) > 0) continue
-                if (dao.countEquivalent(sender, body, ts, type) > 0) continue
 
                 val providerThreadId = cursor.getLongOrNull(threadIdx)
                 val threadId = providerThreadId?.takeIf { it > 0L }
                     ?: ThreadUtils.calculateThreadId(sender)
 
-                dao.insert(
+                val rowId = dao.persistProviderMessage(
                     MessageEntity(
                         sender = sender,
                         body = body,
@@ -136,9 +134,9 @@ class SmsImportWorker(
                         serviceCenter = cursor.getStringOrNull(serviceCenterIdx),
                         dateSent = cursor.getLongOrNull(dateSentIdx),
                         sourceProviderId = providerId
-                    )
+                    ), importing = true
                 )
-                inserted++
+                if (rowId > 0) inserted++
             }
         }
 

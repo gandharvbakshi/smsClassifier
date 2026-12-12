@@ -18,12 +18,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.launch
 
 enum class FilterType {
-    OTP, PHISHING, NEEDS_REVIEW, GENERAL, ALL
+    OTP, PHISHING, NEEDS_REVIEW, GENERAL, UNREAD, ALL, PERSONAL, TRANSACTIONS, PROMOTIONS, STARRED
 }
 
 enum class ViewMode {
@@ -45,27 +45,22 @@ class InboxViewModel(private val database: AppDatabase) : ViewModel() {
     private val _isLoading = MutableStateFlow(false)
     val isLoading: StateFlow<Boolean> = _isLoading.asStateFlow()
 
-    private val _viewMode = MutableStateFlow(ViewMode.MESSAGES)
+    private val _viewMode = MutableStateFlow(ViewMode.THREADS)
     val viewMode: StateFlow<ViewMode> = _viewMode.asStateFlow()
 
+    val unreadOnly = MutableStateFlow(false)
+    val unreadWarnings = database.messageDao().unreadWarnings()
+    val pinned = database.messageDao().pinned()
+    fun recentCode(now: Long) = database.messageDao().latestCode(now - 600_000L, now)
     private var conversationsLoadJob: Job? = null
-    private var countsLoadJob: Job? = null
-
     val messages: Flow<PagingData<MessageEntity>> =
-        _filter.flatMapLatest { filterType ->
-            Pager(
-                config = PagingConfig(pageSize = 20, enablePlaceholders = false),
-                pagingSourceFactory = {
-                    when (filterType) {
-                        FilterType.ALL -> database.messageDao().getAllPaged()
-                        FilterType.OTP -> database.messageDao().getOtpPaged()
-                        FilterType.PHISHING -> database.messageDao().getPhishingPaged()
-                        FilterType.NEEDS_REVIEW -> database.messageDao().getNeedsReviewPaged()
-                        FilterType.GENERAL -> database.messageDao().getGeneralPaged()
-                    }
-                }
-            ).flow
-        }.cachedIn(viewModelScope)
+        combine(_filter, _searchQuery, unreadOnly) { category, query, unread -> Triple(category, query.trim(), unread) }
+            .flatMapLatest { (category, term, unread) ->
+                Pager(
+                    config = PagingConfig(pageSize = 20, enablePlaceholders = false),
+                    pagingSourceFactory = { database.messageDao().inboxPaged(category.name, term, unread) }
+                ).flow
+            }.cachedIn(viewModelScope)
 
     val flaggedMessages: Flow<PagingData<MessageEntity>> =
         Pager(
@@ -73,6 +68,8 @@ class InboxViewModel(private val database: AppDatabase) : ViewModel() {
             pagingSourceFactory = { database.messageDao().getPhishingPaged() }
         ).flow.cachedIn(viewModelScope)
 
+    val unreadMessageCount = database.messageDao().getUnreadCount()
+    val unreadThreadCount = database.messageDao().getUnreadThreadCount()
     val totalCount = database.messageDao().getTotalCount()
     val classifiedMessageCount = database.messageDao().getClassifiedCount()
     val otpMessageCount = database.messageDao().getOtpCount()
@@ -96,17 +93,6 @@ class InboxViewModel(private val database: AppDatabase) : ViewModel() {
     private val _generalCount = MutableStateFlow(0)
     val generalCount: StateFlow<Int> = _generalCount.asStateFlow()
 
-    init {
-        viewModelScope.launch {
-            totalCount.distinctUntilChanged().collect {
-                refreshCounts()
-                if (_viewMode.value == ViewMode.THREADS) {
-                    loadConversations()
-                }
-            }
-        }
-    }
-
     fun setViewMode(mode: ViewMode) {
         if (_viewMode.value != mode) {
             AppContainer.telemetry.logEvent(
@@ -115,9 +101,7 @@ class InboxViewModel(private val database: AppDatabase) : ViewModel() {
             )
         }
         _viewMode.value = mode
-        if (mode == ViewMode.THREADS && _conversations.value.isEmpty()) {
-            loadConversations()
-        }
+        if (mode != ViewMode.THREADS) conversationsLoadJob?.cancel()
     }
 
     fun loadConversations() {
@@ -125,69 +109,27 @@ class InboxViewModel(private val database: AppDatabase) : ViewModel() {
         conversationsLoadJob = viewModelScope.launch {
             _isLoading.value = true
             try {
-                val dao = database.messageDao()
-                val threadIds = dao.getAllThreadIds()
-                
-                updateCounts()
-                
-                val threadInfos = threadIds.mapNotNull { threadId ->
-                    val messages = dao.getMessagesByThread(threadId)
-                    if (messages.isEmpty()) return@mapNotNull null
-                    
-                    val latestMessage = messages.maxByOrNull { it.ts } ?: return@mapNotNull null
-                    val unreadCount = dao.getUnreadCountForThread(threadId)
-                    
-                    ThreadInfo(
-                        threadId = threadId,
-                        address = latestMessage.sender,
-                        snippet = latestMessage.body.take(50) + if (latestMessage.body.length > 50) "..." else "",
-                        lastMessageTime = latestMessage.ts,
-                        messageCount = messages.size,
-                        unreadCount = unreadCount,
-                        latestMessage = latestMessage
-                    )
-                }.sortedByDescending { it.lastMessageTime }
-                
-                // Filter conversations based on selected filter
-                // Check all messages in thread, not just latest
-                val filtered = when (_filter.value) {
-                    FilterType.ALL -> threadInfos
-                    FilterType.OTP -> {
-                        threadInfos.filter { threadInfo ->
-                            val threadMessages = dao.getMessagesByThread(threadInfo.threadId)
-                            threadMessages.any { it.isOtp == true }
+                combine(_filter, _searchQuery, unreadOnly) { category, query, unread -> Triple(category, query.trim(), unread) }
+                    .flatMapLatest { (category, term, unread) ->
+                        database.messageDao().inboxThreads(category.name, term, unread)
+                    }.collect { rows ->
+                        _conversations.value = rows.map { row ->
+                            val message = row.latest
+                            ThreadInfo(
+                                threadId = message.threadId,
+                                address = message.sender,
+                                snippet = message.body.take(130).replace('\n', ' ') + if (message.body.length > 130) "..." else "",
+                                lastMessageTime = message.ts,
+                                messageCount = row.threadSize,
+                                unreadCount = row.unreadTotal,
+                                latestMessage = message
+                            )
                         }
+                        _isLoading.value = false
+
                     }
-                    FilterType.PHISHING -> {
-                        threadInfos.filter { threadInfo ->
-                            val threadMessages = dao.getMessagesByThread(threadInfo.threadId)
-                            threadMessages.any { it.isPhishing == true }
-                        }
-                    }
-                    FilterType.NEEDS_REVIEW -> {
-                        threadInfos.filter { threadInfo ->
-                            val threadMessages = dao.getMessagesByThread(threadInfo.threadId)
-                            threadMessages.any { msg ->
-                                !msg.reviewed && (msg.isPhishing == null || msg.phishScore == null)
-                            }
-                        }
-                    }
-                    FilterType.GENERAL -> {
-                        threadInfos.filter { threadInfo ->
-                            val threadMessages = dao.getMessagesByThread(threadInfo.threadId)
-                            threadMessages.all { msg ->
-                                (msg.isOtp == null || msg.isOtp == false) && 
-                                (msg.isPhishing == null || msg.isPhishing == false)
-                            }
-                        }
-                    }
-                }
-                
-                _conversations.value = filtered
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: Exception) {
-                // Handle error
             } finally {
                 _isLoading.value = false
             }
@@ -196,26 +138,16 @@ class InboxViewModel(private val database: AppDatabase) : ViewModel() {
 
     fun setFilter(filter: FilterType) {
         _filter.value = filter
-        refreshCounts()
-        if (_viewMode.value == ViewMode.THREADS) {
-            loadConversations()
-        }
     }
 
     fun resetToAll() {
         _searchQuery.value = ""
+        unreadOnly.value = false
         setFilter(FilterType.ALL)
     }
 
     fun setSearchQuery(query: String) {
         _searchQuery.value = query
-    }
-
-    private fun refreshCounts() {
-        countsLoadJob?.cancel()
-        countsLoadJob = viewModelScope.launch {
-            updateCounts()
-        }
     }
 
     private suspend fun updateCounts() {

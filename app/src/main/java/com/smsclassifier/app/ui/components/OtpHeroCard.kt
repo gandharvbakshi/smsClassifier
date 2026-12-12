@@ -155,6 +155,9 @@ fun OtpListCard(
                     maxLines = 1
                 )
             }
+            com.smsclassifier.app.util.ClassificationUtils.riskBadgeType(message)?.let { badge ->
+                com.smsclassifier.app.ui.badges.ClassificationBadge(type = badge)
+            }
             OtpPurposeLabel(
                 presentation = presentation,
                 centered = true,

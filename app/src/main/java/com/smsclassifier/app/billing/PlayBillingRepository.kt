@@ -53,13 +53,10 @@ class PlayBillingRepository(private val context: Context) {
         private fun selectedAnnualOffer(
             productDetails: ProductDetails
         ): ProductDetails.SubscriptionOfferDetails? =
-            productDetails.subscriptionOfferDetails
-                ?.firstOrNull { offer ->
-                    offer.basePlanId == BASE_PLAN_ANNUAL && offer.offerId.isNullOrBlank()
-                }
-                ?: productDetails.subscriptionOfferDetails
-                    ?.firstOrNull { offer -> offer.basePlanId == BASE_PLAN_ANNUAL }
-                ?: productDetails.subscriptionOfferDetails?.firstOrNull()
+            productDetails.subscriptionOfferDetails?.firstOrNull { offer ->
+                offer.basePlanId == BASE_PLAN_ANNUAL && offer.offerId.isNullOrBlank() &&
+                    offer.pricingPhases.pricingPhaseList.lastOrNull()?.billingPeriod == "P1Y"
+            }
 
         private fun recurringPricingPhase(
             productDetails: ProductDetails?
@@ -219,6 +216,10 @@ class PlayBillingRepository(private val context: Context) {
     }
 
     private fun handlePurchase(purchase: Purchase, fromUserFlow: Boolean) {
+        if (purchase.purchaseState == Purchase.PurchaseState.PENDING && fromUserFlow) {
+            _purchaseError.tryEmit("Payment pending. Pro will unlock after Google Play confirms payment. You can restore purchases later.")
+            return
+        }
         if (purchase.purchaseState != Purchase.PurchaseState.PURCHASED) return
 
         val productId = when {

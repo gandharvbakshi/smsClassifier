@@ -3,7 +3,10 @@ package com.smsclassifier.app.work
 import android.content.Context
 
 import androidx.work.Constraints
+import androidx.work.Data
 import com.smsclassifier.app.util.AppLog
+import com.smsclassifier.app.util.ClassificationUtils
+import com.smsclassifier.app.util.NotificationHelper
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -36,12 +39,18 @@ class ClassificationWorker(
 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         AppLog.d(TAG, "doWork() started")
+        val arrivalId = inputData.getLong(ClassificationWorkerPolicy.ARRIVAL_MESSAGE_ID, 0L)
         try {
             val database = AppDatabase.getDatabase(applicationContext)
             AppLog.d(TAG, "Database initialized")
 
             val featureExtractor = FeatureExtractor(applicationContext)
-            val unclassifiedMessages = database.messageDao().getUnclassified(limit = BATCH_LIMIT)
+            val unclassifiedMessages = if (arrivalId > 0L) {
+                listOfNotNull(database.messageDao().getById(arrivalId))
+                    .filter(ClassificationWorkerPolicy::needsClassification)
+            } else {
+                database.messageDao().getUnclassified(limit = BATCH_LIMIT)
+            }
             AppLog.d(TAG, "Found ${unclassifiedMessages.size} unclassified messages")
 
             if (unclassifiedMessages.isEmpty()) {
@@ -69,7 +78,7 @@ class ClassificationWorker(
                             reasonsJson = null,
                             reviewed = true
                         )
-                        database.messageDao().update(emptyMessage)
+                        database.saveClassification(emptyMessage)
                         return@forEach
                     }
 
@@ -154,7 +163,16 @@ class ClassificationWorker(
                         usedServerResult = usedServerResult
                     )
 
-                    database.messageDao().update(updatedMessage)
+                    database.saveClassification(updatedMessage)
+                    if (ClassificationUtils.requiresCaution(updatedMessage)) {
+                        runCatching {
+                            database.messageDao().getById(message.id)?.takeIf {
+                                !it.read && !it.riskCorrected && ClassificationUtils.requiresCaution(it)
+                            }?.let { NotificationHelper.escalateActiveAlert(applicationContext, it) }
+                        }.onFailure {
+                            AppLog.w(TAG, "Could not update an active alert")
+                        }
+                    }
                     AppContainer.telemetry.maybeLogFirstSmsClassified()
                 } catch (e: Exception) {
                     AppLog.e(TAG, "Failed to classify message ${message.id}: ${e.message}", e)
@@ -164,7 +182,7 @@ class ClassificationWorker(
                             message = message,
                             errorMessage = e.message ?: "Unknown error"
                         )
-                        database.messageDao().update(failedMessage)
+                        database.saveClassification(failedMessage)
                     } catch (dbError: Exception) {
                         AppLog.e(TAG, "Failed to update message after classification error", dbError)
                     }
@@ -200,7 +218,8 @@ class ClassificationWorker(
                 )
             }
 
-            val hasMore = database.messageDao().getUnclassified(limit = 1).isNotEmpty()
+            val hasMore = arrivalId <= 0L &&
+                database.messageDao().getUnclassified(limit = 1).isNotEmpty()
             if (hasMore) {
                 AppLog.d(TAG, "More unclassified messages remain; queueing next classification batch")
                 enqueue(applicationContext)
@@ -214,9 +233,15 @@ class ClassificationWorker(
         }
     }
 
+    private suspend fun AppDatabase.saveClassification(row: com.smsclassifier.app.data.MessageEntity) {
+        messageDao().saveClassification(
+            row.id, row.isOtp, row.otpIntent, row.isPhishing, row.phishScore,
+            row.reasonsJson, row.linkVerdictsJson
+        )
+    }
+
     companion object {
         private const val TAG = "ClassificationWorker"
-        private const val WORK_NAME = "classify_sms"
         private const val BATCH_LIMIT = 50
 
         private fun recordServerFailure(counts: MutableMap<String, Int>, reason: String) {
@@ -238,11 +263,32 @@ class ClassificationWorker(
                 .build()
 
             WorkManager.getInstance(context).enqueueUniqueWork(
-                WORK_NAME,
+                ClassificationWorkerPolicy.BATCH_WORK_NAME,
                 ExistingWorkPolicy.APPEND_OR_REPLACE,
                 request
             )
             AppLog.d(TAG, "Work enqueued successfully with id=${request.id}")
+        }
+
+        fun enqueueArrival(context: Context, messageId: Long) {
+            if (messageId <= 0L) return
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+                .build()
+            val request = OneTimeWorkRequestBuilder<ClassificationWorker>()
+                .setConstraints(constraints)
+                .setInputData(
+                    Data.Builder()
+                        .putLong(ClassificationWorkerPolicy.ARRIVAL_MESSAGE_ID, messageId)
+                        .build()
+                )
+                .addTag("classification_arrival")
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                ClassificationWorkerPolicy.ARRIVAL_WORK_NAME,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
+                request
+            )
         }
     }
 }

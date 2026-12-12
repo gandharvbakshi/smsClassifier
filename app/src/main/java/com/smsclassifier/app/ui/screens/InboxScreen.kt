@@ -1,6 +1,10 @@
 package com.smsclassifier.app.ui.screens
 
 import android.widget.Toast
+import com.smsclassifier.app.util.InboxPrefs
+import androidx.compose.material3.FilterChip
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -117,19 +121,16 @@ fun InboxScreen(
     val viewMode by viewModel.viewMode.collectAsState()
     val clipboardManager = LocalClipboardManager.current
     val context = LocalContext.current
-    val selection = rememberBulkDeleteSelection(Triple(viewMode, filter, searchQuery))
-
-    val totalCount by viewModel.totalCount.collectAsState(initial = 0)
+    val unreadOnly by viewModel.unreadOnly.collectAsState()
+    val selection = rememberBulkDeleteSelection(Triple(viewMode, filter, searchQuery to unreadOnly))
+    val warnings by viewModel.unreadWarnings.collectAsState(initial = 0)
+    val pinned by viewModel.pinned.collectAsState(initial = emptyList())
+    var compact by remember { mutableStateOf(InboxPrefs.compact(context)) }
     val classifiedMessageCount by viewModel.classifiedMessageCount.collectAsState(initial = 0)
-    val otpMessageCount by viewModel.otpMessageCount.collectAsState(initial = 0)
-    val phishingMessageCount by viewModel.phishingMessageCount.collectAsState(initial = 0)
-    val needsReviewMessageCount by viewModel.needsReviewMessageCount.collectAsState(initial = 0)
-    val generalMessageCount by viewModel.generalMessageCount.collectAsState(initial = 0)
-    val totalThreadCount by viewModel.totalThreadCount.collectAsState(initial = 0)
-    val otpCount by viewModel.otpCount.collectAsState(initial = 0)
-    val phishingCount by viewModel.phishingCount.collectAsState(initial = 0)
-    val needsReviewCount by viewModel.needsReviewCount.collectAsState(initial = 0)
-    val generalCount by viewModel.generalCount.collectAsState(initial = 0)
+    val clock by produceState(System.currentTimeMillis()) {
+        while (true) { delay(15_000L); value = System.currentTimeMillis() }
+    }
+    val recent by remember(clock) { viewModel.recentCode(clock + 15_000L) }.collectAsState(initial = null)
 
     LaunchedEffect(viewMode) {
         if (viewMode == ViewMode.THREADS) {
@@ -140,14 +141,6 @@ fun InboxScreen(
     LaunchedEffect(resetToAllRequest) {
         if (resetToAllRequest > 0) {
             viewModel.resetToAll()
-        }
-    }
-
-    val filteredConversations = remember(conversations, searchQuery) {
-        if (searchQuery.isBlank()) conversations
-        else conversations.filter {
-            it.address.contains(searchQuery, ignoreCase = true) ||
-                it.snippet.contains(searchQuery, ignoreCase = true)
         }
     }
 
@@ -176,6 +169,10 @@ fun InboxScreen(
                     onSearchChange = viewModel::setSearchQuery,
                     viewMode = viewMode,
                     onViewModeChange = viewModel::setViewMode,
+                    unreadOnly = unreadOnly,
+                    toggleUnread = { viewModel.unreadOnly.value = !unreadOnly },
+                    compact = compact,
+                    toggleCompact = { compact = !compact; InboxPrefs.setCompact(context, compact) },
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -184,48 +181,63 @@ fun InboxScreen(
                 FilterChips(
                     selectedFilter = filter,
                     onFilterSelected = viewModel::setFilter,
-                    counts = if (viewMode == ViewMode.MESSAGES) {
-                        mapOf(
-                            FilterType.OTP to otpMessageCount,
-                            FilterType.PHISHING to phishingMessageCount,
-                            FilterType.NEEDS_REVIEW to needsReviewMessageCount,
-                            FilterType.GENERAL to generalMessageCount,
-                            FilterType.ALL to totalCount
-                        )
-                    } else {
-                        mapOf(
-                            FilterType.OTP to otpCount,
-                            FilterType.PHISHING to phishingCount,
-                            FilterType.NEEDS_REVIEW to needsReviewCount,
-                            FilterType.GENERAL to generalCount,
-                            FilterType.ALL to totalThreadCount
-                        )
-                    },
+                    counts = emptyMap(),
                     modifier = Modifier.fillMaxWidth()
                 )
-
-                InboxEntitlementBanners(
-                    ui = entitlementUi,
-                    classifiedMessageCount = classifiedMessageCount,
-                    otpMessageCount = otpMessageCount,
-                    phishingMessageCount = phishingMessageCount
-                )
+                if (searchQuery.isBlank() && filter == FilterType.ALL && !unreadOnly) {
+                    if (warnings > 0) {
+                        TextButton(onClick = { viewModel.setFilter(FilterType.PHISHING) },
+                            modifier = Modifier.fillMaxWidth()) {
+                            Text("Review suspicious messages ($warnings unread)",
+                                color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    recent?.takeIf { it.ts in (clock - 600_000L)..(clock + 15_000L) &&
+                        !ClassificationUtils.requiresCaution(it) &&
+                        com.smsclassifier.app.util.ArrivalRisk.reason(it.body) == null }?.let { sms ->
+                        ClassificationUtils.extractOtpForCopy(sms)?.let { code ->
+                            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Recent code · " + sms.sender, maxLines = 1,
+                                        style = MaterialTheme.typography.labelLarge)
+                                    Text("Never share login or payment codes",
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
+                                TextButton(onClick = {
+                                    if (System.currentTimeMillis() - sms.ts in 0L..600_000L)
+                                        clipboardManager.setText(AnnotatedString(code))
+                                    else return@TextButton
+                                    Toast.makeText(context, "Code copied", Toast.LENGTH_SHORT).show()
+                                }) { Text("Copy $code") }
+                            }
+                        }
+                    }
+                    if (warnings == 0 && recent == null) {
+                        InboxEntitlementBanners(ui = entitlementUi, classifiedMessageCount = classifiedMessageCount)
+                    }
+                }
             }
 
             when (viewMode) {
                 ViewMode.THREADS -> {
                     BulkDeleteControls(
                         selection, viewModel.bulkDelete, conversations = true,
-                        canSelect = filteredConversations.isNotEmpty() && !isLoading
+                        canSelect = conversations.isNotEmpty() && !isLoading
                     )
                     when {
-                        isLoading && filteredConversations.isEmpty() -> {
+                        isLoading && conversations.isEmpty() -> {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 CircularProgressIndicator()
                             }
                         }
 
-                        filteredConversations.isEmpty() -> {
+                        conversations.isEmpty() && (filter != FilterType.ALL || searchQuery.isNotBlank() || unreadOnly) -> {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text("No conversations match this filter")
+                            }
+                        }
+                        conversations.isEmpty() -> {
                             EmptyInboxState(
                                 onSetDefaultSms = onSetDefaultSms,
                                 modifier = Modifier
@@ -248,7 +260,7 @@ fun InboxScreen(
                                     contentPadding = PaddingValues(top = 6.dp, bottom = 88.dp)
                                 ) {
                                     itemsIndexed(
-                                        items = filteredConversations,
+                                        items = conversations,
                                         key = { _, c -> c.threadId }
                                     ) { index, conversation ->
                                         if (selection.active) {
@@ -258,13 +270,19 @@ fun InboxScreen(
                                             )
                                         } else ConversationItem(
                                             thread = conversation,
-                                            onClick = { onThreadClick(conversation.threadId) },
+                                            compact = compact,
+                                            pinned = conversation.address in pinned,
+                                            onClick = {
+                                                val match = conversation.latestMessage
+                                                if (match != null && (searchQuery.isNotBlank() || filter != FilterType.ALL || unreadOnly || ClassificationUtils.requiresCaution(match))) onMessageClick(match.id)
+                                                else onThreadClick(conversation.threadId)
+                                            },
                                             onLongClick = conversation.latestMessage?.let { message ->
                                                 { onMessageClick(message.id) }
                                             },
                                             modifier = Modifier.fillMaxWidth()
                                         )
-                                        if (index < filteredConversations.lastIndex) {
+                                        if (index < conversations.lastIndex) {
                                             Divider(
                                                 modifier = Modifier.padding(start = 78.dp),
                                                 color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f),
@@ -299,7 +317,7 @@ fun InboxScreen(
                         }
 
                         refreshState is LoadState.NotLoading && pagingItems.itemCount == 0 -> {
-                            if (filter == FilterType.ALL && searchQuery.isBlank()) {
+                            if (filter == FilterType.ALL && searchQuery.isBlank() && !unreadOnly) {
                                 EmptyInboxState(
                                     onSetDefaultSms = onSetDefaultSms,
                                     modifier = Modifier
@@ -335,7 +353,7 @@ fun InboxScreen(
                                         key = pagingItems.itemKey { it.id }
                                     ) { idx ->
                                         val msg = pagingItems[idx] ?: return@items
-                                        val otpCode = if (filter == FilterType.OTP) {
+                                        val otpCode = if (filter == FilterType.OTP && !ClassificationUtils.requiresCaution(msg)) {
                                             ClassificationUtils.extractOtpForCopy(msg)
                                         } else {
                                             null
@@ -467,6 +485,10 @@ private fun InboxHeader(
     onSearchChange: (String) -> Unit,
     viewMode: ViewMode,
     onViewModeChange: (ViewMode) -> Unit,
+    unreadOnly: Boolean,
+    toggleUnread: () -> Unit,
+    compact: Boolean,
+    toggleCompact: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
@@ -479,7 +501,7 @@ private fun InboxHeader(
         Surface(
             modifier = Modifier
                 .weight(1f)
-                .height(44.dp),
+                .height(48.dp),
             shape = RoundedCornerShape(22.dp),
             color = MaterialTheme.colorScheme.surfaceVariant
         ) {
@@ -536,6 +558,8 @@ private fun InboxHeader(
             }
         }
 
+        FilterChip(selected = unreadOnly, onClick = toggleUnread,
+            label = { Text(if (unreadOnly) "✓ Unread" else "Unread") })
         Box {
             IconButton(onClick = { menuExpanded = true }) {
                 Icon(Icons.Default.MoreVert, contentDescription = "More options")
@@ -544,6 +568,10 @@ private fun InboxHeader(
                 expanded = menuExpanded,
                 onDismissRequest = { menuExpanded = false }
             ) {
+                DropdownMenuItem(
+                    text = { Text(if (compact) "Two-line previews" else "Compact previews") },
+                    onClick = { toggleCompact(); menuExpanded = false }
+                )
                 DropdownMenuItem(
                     text = { Text("By message") },
                     onClick = {
@@ -574,11 +602,8 @@ private fun InboxHeader(
 @Composable
 private fun InboxEntitlementBanners(
     ui: InboxEntitlementUi,
-    classifiedMessageCount: Int,
-    otpMessageCount: Int,
-    phishingMessageCount: Int
+    classifiedMessageCount: Int
 ) {
-    val trialAvailable = !AppContainer.entitlementManager.hasTrialStarted()
     val trialLabel = AppContainer.entitlementManager.trialDurationLabel()
 
     Column(
@@ -609,9 +634,6 @@ private fun InboxEntitlementBanners(
             val copy = trialNudgeCopy(
                 milestone = milestone.daysRemaining,
                 daysRemaining = ui.trialDaysRemaining.coerceIn(1, milestone.daysRemaining),
-                classifiedMessageCount = classifiedMessageCount,
-                otpMessageCount = otpMessageCount,
-                phishingMessageCount = phishingMessageCount,
                 formattedPrice = ui.formattedPrice
             )
             EntitlementBannerCard(
@@ -639,24 +661,12 @@ private fun InboxEntitlementBanners(
         }
         if (showPostValueTrialOffer) {
             EntitlementBannerCard(
-                label = "Try Pro after seeing it work",
-                body = "Your first messages are sorted. Start a $trialLabel Pro trial for cloud scam warnings and clearer risk reasons.",
-                primaryText = "Start $trialLabel trial",
+                label = "Cloud scam warnings",
+                body = "Folders, reminders and local warnings stay free. Try extra cloud checks for $trialLabel.",
+                primaryText = "See trial details",
                 onPrimary = ui.onPostValueTrialOfferStart,
                 secondaryText = "Not now",
                 onSecondary = ui.onPostValueTrialOfferDismiss,
-            )
-        }
-        if (ui.showUnlockPro) {
-            EntitlementBannerCard(
-                label = "Pro needed",
-                body = if (trialAvailable) {
-                    "Scam warnings are unavailable here. Start a Pro trial ($trialLabel) or subscribe for scam warnings."
-                } else {
-                    "Scam warnings are unavailable here. Subscribe to Pro for scam warnings."
-                },
-                primaryText = if (trialAvailable) "Start trial" else "Subscribe",
-                onPrimary = ui.onUnlockPro
             )
         }
     }

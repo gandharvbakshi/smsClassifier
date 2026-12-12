@@ -1,0 +1,8 @@
+allprojects { project ->
+    project.plugins.withId('com.android.application') {
+        project.androidComponents.finalizeDsl { dsl ->
+            dsl.buildTypes.getByName('debug').applicationIdSuffix = '.activationqa'
+            dsl.sourceSets.getByName('debug').manifest.srcFile(project.rootProject.file('scripts/qa/isolated-manifest.xml'))
+        }
+    }
+}

@@ -25,14 +25,25 @@ import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.data.SettingsRepository
 import com.smsclassifier.app.data.MessageEntity
 import com.smsclassifier.app.ui.badges.SensitivityType
-import com.smsclassifier.app.ui.components.DeleteMessageButton
+import android.content.Intent
+import android.net.Uri
+import android.provider.ContactsContract
+import androidx.compose.material.icons.filled.Delete
+import com.smsclassifier.app.ui.components.SingleSmsDeleteDialog
+import com.smsclassifier.app.ui.components.AlreadyActedDialog
+import com.smsclassifier.app.ui.components.GuardedCopyDialog
 import com.smsclassifier.app.ui.components.MessageSenderCard
 import com.smsclassifier.app.ui.components.MessageVerdictBand
 import com.smsclassifier.app.ui.components.MessageVerdictTone
+import com.smsclassifier.app.ui.components.OrganizeMessage
 import com.smsclassifier.app.ui.components.OtpHeroCard
 import com.smsclassifier.app.ui.components.ReportWrongButton
-import com.smsclassifier.app.ui.components.ScamRiskMeter
+import com.smsclassifier.app.ui.components.RiskDecisionDialog
+import com.smsclassifier.app.ui.components.RiskWarningCard
+import com.smsclassifier.app.ui.components.RiskWarningPolicy
+import com.smsclassifier.app.ui.components.VerifyIndependentlyDialog
 import com.smsclassifier.app.ui.components.WhyList
+import com.smsclassifier.app.util.ArrivalRisk
 import com.smsclassifier.app.ui.viewmodel.DetailViewModel
 import com.smsclassifier.app.util.ClassificationUtils
 import com.smsclassifier.app.util.LinkInteractionPolicy
@@ -59,6 +70,7 @@ fun DetailScreen(
 ) {
     val message by viewModel.message.collectAsState()
     val isRetrying by viewModel.isRetrying.collectAsState()
+    val canUndoRisk by viewModel.canUndoRisk.collectAsState()
     
     LaunchedEffect(messageId) {
         viewModel.loadMessage(messageId)
@@ -73,6 +85,7 @@ fun DetailScreen(
     val trialAvailable = !entitlementManager.hasTrialStarted()
     val trialLabel = entitlementManager.trialDurationLabel()
 
+    var showDelete by remember(messageId) { mutableStateOf(false) }
     var showReportDialog by remember { mutableStateOf(false) }
     var reportNote by remember { mutableStateOf("") }
     var reportType by remember { mutableStateOf<ReportIssueOption?>(null) }
@@ -80,12 +93,39 @@ fun DetailScreen(
     var reportSubmitting by remember { mutableStateOf(false) }
     val reportSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val canReply = message?.let { ReplyPolicy.recipient(it.sender) != null } == true
-    val riskyReply = message?.let(ReplyPolicy::requiresConfirmation) == true
+    val warningText = remember(
+        message?.id,
+        message?.body,
+        message?.isPhishing,
+        message?.phishScore,
+        message?.userCorrected,
+        message?.riskCorrected,
+        message?.reasonsJson
+    ) {
+        val loaded = message ?: return@remember null
+        RiskWarningPolicy.warningText(
+            arrivalReason = ArrivalRisk.reason(loaded.body),
+            classifierCaution = ClassificationUtils.requiresCaution(loaded),
+            fallback = ClassificationUtils.plainReasons(loaded, parseReasons(loaded.reasonsJson)).firstOrNull(),
+            riskDismissed = loaded.riskCorrected && loaded.isPhishing != true
+        )
+    }
+    val riskDismissed = message?.let { it.riskCorrected && it.isPhishing != true } == true
+    val riskVisible = warningText != null
+    val riskyReply = RiskWarningPolicy.replyNeedsConfirmation(
+        riskVisible = riskVisible,
+        policyRequires = message?.let(ReplyPolicy::requiresConfirmation) == true
+    )
     var showReplyWarning by rememberSaveable(messageId) { mutableStateOf(false) }
+    var showVerify by remember(messageId) { mutableStateOf(false) }
+    var showActed by remember(messageId) { mutableStateOf(false) }
+    var pendingRiskKind by remember(messageId) { mutableStateOf<RiskWarningPolicy.DecisionKind?>(null) }
+    var contributeRedacted by remember(messageId) { mutableStateOf(false) }
+    var guardedCopyText by remember(messageId) { mutableStateOf<String?>(null) }
     LaunchedEffect(showReplyWarningOnOpen, message) {
         val loaded = message ?: return@LaunchedEffect
         if (showReplyWarningOnOpen) {
-            showReplyWarning = ReplyPolicy.route(loaded) == ReplyPolicy.Route.CONFIRM
+            showReplyWarning = riskVisible || ReplyPolicy.route(loaded) == ReplyPolicy.Route.CONFIRM
             onReplyWarningShown()
         }
     }
@@ -105,6 +145,11 @@ fun DetailScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { showDelete = true }, enabled = message?.id == messageId) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete message")
                     }
                 },
                 colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
@@ -156,35 +201,24 @@ fun DetailScreen(
                 ClassificationUtils.extractOtpForCopy(msg)
             }
             val reasons = parseReasons(msg.reasonsJson)
-            val hasError = msg.isOtp == null && msg.isPhishing == null &&
-                reasons.any { it.contains("error", ignoreCase = true) ||
-                             it.contains("unable", ignoreCase = true) ||
-                             it.contains("failed", ignoreCase = true) ||
-                             it.contains("timeout", ignoreCase = true) }
             val riskLevel = ClassificationUtils.detailRiskLevel(msg)
-            val riskLabel = ClassificationUtils.riskSummary(msg)
-            val scamLikely = ClassificationUtils.isScamLikely(msg)
-            val linkSafetyPassed = LinkInteractionPolicy.isAllowed(
-                scamLikely = scamLikely,
-                linkVerdictsJson = msg.linkVerdictsJson,
-                messageBody = msg.body
+            val unchecked = riskLevel == ClassificationUtils.RiskLevel.NONE
+            val hasError = unchecked && !msg.userCorrected && reasons.any {
+                it.contains("Classification error", ignoreCase = true) ||
+                    it.contains("using basic on-device", ignoreCase = true)
+            }
+            val showUpgrade = AppContainer.entitlementManager.shouldShowDetailUnlockPlaceholder(msg) &&
+                !hasError && !msg.userCorrected && msg.type == 1
+            val linkSafetyPassed = RiskWarningPolicy.allowMessageLinks(
+                riskVisible = riskVisible,
+                policyAllowed = riskLevel == ClassificationUtils.RiskLevel.LOW &&
+                    LinkInteractionPolicy.isAllowed(
+                        scamLikely = ClassificationUtils.requiresCaution(msg),
+                        linkVerdictsJson = msg.linkVerdictsJson,
+                        messageBody = msg.body
+                    )
             )
-            val showOtpHero = otpCode != null
-            val verdictTone = when {
-                scamLikely -> MessageVerdictTone.SCAM
-                showOtpHero -> MessageVerdictTone.OTP
-                else -> MessageVerdictTone.SAFE
-            }
-            val verdictTitle = when (verdictTone) {
-                MessageVerdictTone.SCAM -> "This looks like a scam"
-                MessageVerdictTone.OTP -> "OTP found"
-                MessageVerdictTone.SAFE -> "Looks safe"
-            }
-            val verdictBody = when (verdictTone) {
-                MessageVerdictTone.SCAM -> "Do not tap links or share private details from this message."
-                MessageVerdictTone.OTP -> "Use this OTP only for the action you requested."
-                MessageVerdictTone.SAFE -> "This reads like a normal message. No scam signs found."
-            }
+            val phone = ReplyPolicy.recipient(msg.sender)
             val plainReasons = ClassificationUtils.plainReasons(msg, reasons)
             Column(
                 modifier = modifier
@@ -195,31 +229,111 @@ fun DetailScreen(
                     .testTag("detail-scroll"),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                warningText?.let { reason ->
+                    RiskWarningCard(
+                        reason = reason,
+                        canUndo = canUndoRisk,
+                        onVerify = { showVerify = true },
+                        onAlreadyActed = { showActed = true },
+                        onReportScam = {
+                            contributeRedacted = false
+                            pendingRiskKind = RiskWarningPolicy.DecisionKind.REPORT_SCAM
+                        },
+                        onLooksLegitimate = {
+                            contributeRedacted = false
+                            pendingRiskKind = RiskWarningPolicy.DecisionKind.LOOKS_LEGITIMATE
+                        },
+                        onUndo = {
+                            viewModel.undoRiskDecision { saved ->
+                                coroutineScope.launch {
+                                    snackbarHostState.showSnackbar(
+                                        if (saved) "Restored the previous warning."
+                                        else "Could not restore the previous warning."
+                                    )
+                                }
+                            }
+                        }
+                    )
+                }
+                if (canUndoRisk && !riskVisible) {
+                    TextButton(onClick = { viewModel.undoRiskDecision() }) {
+                        Text("Marked as legitimate  ·  Undo")
+                    }
+                }
                 MessageSenderCard(
                     friendlySender = friendlySender,
                     rawSender = msg.sender,
                     timestamp = formatFriendlyTime(msg.ts),
                     body = msg.body,
                     linksEnabled = linkSafetyPassed,
+                    copyGuarded = RiskWarningPolicy.copyIsGuarded(riskVisible),
                     onCopyMessage = {
-                        clipboardManager.setText(AnnotatedString(msg.body))
-                        AppContainer.telemetry.logCtaTap("detail", "copy_message")
-                        coroutineScope.launch {
-                            snackbarHostState.showSnackbar("Message copied to clipboard")
+                        if (RiskWarningPolicy.copyIsGuarded(riskVisible)) {
+                            guardedCopyText = msg.body
+                        } else {
+                            clipboardManager.setText(AnnotatedString(msg.body))
+                            AppContainer.telemetry.logCtaTap("detail", "copy_message")
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar("Message copied to clipboard")
+                            }
                         }
                     },
                     onOpenLink = { url ->
-                        AppContainer.telemetry.logCtaTap("detail", "open_safe_link")
-                        runCatching { uriHandler.openUri(url) }
-                            .onFailure {
-                                coroutineScope.launch {
-                                    snackbarHostState.showSnackbar("Could not open this link")
+                        if (linkSafetyPassed) {
+                            AppContainer.telemetry.logCtaTap("detail", "open_safe_link")
+                            runCatching { uriHandler.openUri(url) }
+                                .onFailure {
+                                    coroutineScope.launch {
+                                        snackbarHostState.showSnackbar("Could not open this link")
+                                    }
                                 }
+                        } else {
+                            coroutineScope.launch {
+                                snackbarHostState.showSnackbar("This link stays closed until the message is safe")
                             }
+                        }
                     }
                 )
+                OrganizeMessage(message = msg)
 
-                if (!hasError && otpCode != null) {
+                if (phone != null && !riskVisible) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        TextButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(phone))
+                                coroutineScope.launch { snackbarHostState.showSnackbar("Number copied") }
+                            }
+                        ) { Text("Copy number") }
+                        TextButton(
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val intent = Intent(Intent.ACTION_INSERT_OR_EDIT).apply {
+                                    type = ContactsContract.Contacts.CONTENT_ITEM_TYPE
+                                    putExtra(ContactsContract.Intents.Insert.PHONE, phone)
+                                }
+                                runCatching { context.startActivity(intent) }.onFailure {
+                                    coroutineScope.launch { snackbarHostState.showSnackbar("Could not open Contacts") }
+                                }
+                            }
+                        ) { Text("Save contact") }
+                    }
+                }
+
+                if (!riskVisible && !riskDismissed && ClassificationUtils.requiresCaution(msg)) {
+                    val high = riskLevel == ClassificationUtils.RiskLevel.HIGH
+                    val tone = if (high) MessageVerdictTone.SCAM else MessageVerdictTone.CAUTION
+                    MessageVerdictBand(
+                        tone = tone,
+                        title = if (high) "This looks like a scam" else "Be careful",
+                        body = "Verify the sender independently. Avoid links and keep personal details private."
+                    )
+                    if (plainReasons.isNotEmpty()) {
+                        WhyList(title = "Why it looks risky", reasons = plainReasons, tone = tone)
+                    }
+                }
+
+                if (otpCode != null && !riskVisible) {
                     OtpHeroCard(
                         message = msg,
                         code = otpCode,
@@ -233,133 +347,41 @@ fun DetailScreen(
                     )
                 }
 
-                if (AppContainer.entitlementManager.shouldShowDetailUnlockPlaceholder(msg)) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Cloud classification locked",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = if (trialAvailable) {
-                                    "Scam warnings are unavailable here. Start a Pro trial ($trialLabel) or subscribe for cloud scam warnings and risk analysis. Cloud checks send message text and sender over HTTPS."
-                                } else {
-                                    "Scam warnings are unavailable here. Subscribe to Pro for cloud scam warnings and risk analysis. Cloud checks send message text and sender over HTTPS."
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer
-                            )
-                            Button(
-                                onClick = {
-                                    AppContainer.telemetry.logEvent(
-                                        "pro_feature_blocked",
-                                        mapOf("surface" to "detail")
-                                    )
-                                    onOpenPaywall()
-                                },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (trialAvailable) "Start trial / Subscribe" else "Subscribe")
-                            }
-                        }
-                    }
-                }
-                
-                if (hasError) {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer
-                        )
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Text(
-                                text = "Classification Error",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Text(
-                                text = reasons.firstOrNull { 
-                                    it.contains("error", ignoreCase = true) || 
-                                    it.contains("unable", ignoreCase = true) ||
-                                    it.contains("failed", ignoreCase = true) ||
-                                    it.contains("timeout", ignoreCase = true)
-                                } ?: "Unable to classify this message",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onErrorContainer
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Button(
-                                onClick = {
-                                    AppContainer.telemetry.logCtaTap("detail", "retry_classification")
-                                    viewModel.retryClassification()
-                                },
-                                enabled = !isRetrying,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Row(
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (isRetrying) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(16.dp),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            strokeWidth = 2.dp
-                                        )
-                                        Spacer(modifier = Modifier.width(8.dp))
-                                    }
-                                    Text(if (isRetrying) "Retrying..." else "Retry Classification")
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    if (!showOtpHero || scamLikely) {
-                        MessageVerdictBand(
-                            tone = verdictTone,
-                            title = verdictTitle,
-                            body = verdictBody
-                        )
-                        ScamRiskMeter(
-                            level = riskLevel,
-                            label = riskLabel
-                        )
-                    }
-
-                    WhyList(
-                        title = if (scamLikely) "Why it looks risky" else "Why we think this",
-                        reasons = plainReasons,
-                        tone = verdictTone
+                if (showUpgrade && !riskVisible && !riskDismissed) {
+                    Text(
+                        "Local checks can miss scams. Pro can also check message text and sender in the cloud over HTTPS.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-
-                    if (scamLikely) {
-                        DeleteMessageButton(
-                            onClick = {
-                                viewModel.deleteMessage {
-                                    coroutineScope.launch {
-                                        snackbarHostState.showSnackbar("Message deleted")
-                                    }
-                                    onBack()
-                                }
-                            }
-                        )
+                    TextButton(onClick = {
+                        AppContainer.telemetry.logEvent("pro_feature_blocked", mapOf("surface" to "detail"))
+                        onOpenPaywall()
+                    }) {
+                        Text(if (trialAvailable) "See $trialLabel trial details" else "See Pro features")
                     }
                 }
-                
+
+                if (hasError) {
+                    Text("Scam check unavailable. Verify the sender before acting.")
+                    if (AppContainer.entitlementManager.isPro()) {
+                        OutlinedButton(
+                            onClick = { viewModel.retryClassification() },
+                            enabled = !isRetrying
+                        ) { Text(if (isRetrying) "Retrying..." else "Retry check") }
+                    }
+                } else if (unchecked && !showUpgrade && !riskVisible && msg.type == 1) {
+                    Text(
+                        if (msg.userCorrected) "Your correction was saved. The sender is unverified."
+                        else "No cloud verdict. Check the sender independently.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else if (riskLevel == ClassificationUtils.RiskLevel.LOW && otpCode == null && msg.type == 1) {
+                    Text(
+                        "No scam signs detected. This does not verify the sender.",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
                 ReportWrongButton(
                     onClick = {
                         AppContainer.telemetry.logEvent(
@@ -377,6 +399,17 @@ fun DetailScreen(
             Box(modifier = Modifier.fillMaxSize()) {
                 CircularProgressIndicator()
             }
+        }
+    }
+
+    if (showDelete) {
+        message?.takeIf { it.id == messageId }?.let { target ->
+            SingleSmsDeleteDialog(
+                message = target,
+                deletion = viewModel.bulkDelete,
+                onDismiss = { showDelete = false },
+                onDeleted = onBack
+            )
         }
     }
 
@@ -487,6 +520,91 @@ fun DetailScreen(
             )
         }
     }
+
+    if (showVerify) {
+        VerifyIndependentlyDialog(onDismiss = { showVerify = false })
+    }
+    if (showActed) {
+        AlreadyActedDialog(
+            body = message?.body.orEmpty(),
+            onDismiss = { showActed = false },
+            onDial1930 = {
+                val intent = Intent(Intent.ACTION_DIAL, Uri.parse(RiskWarningPolicy.LOSS_DIAL_URI))
+                runCatching { context.startActivity(intent) }.onFailure {
+                    coroutineScope.launch { snackbarHostState.showSnackbar("Could not open the phone app") }
+                }
+            },
+            onOpenUrl = { url ->
+                if (RiskWarningPolicy.isOfficialHttp(url)) {
+                    runCatching { uriHandler.openUri(url) }.onFailure {
+                        coroutineScope.launch { snackbarHostState.showSnackbar("Could not open this link") }
+                    }
+                }
+            }
+        )
+    }
+    guardedCopyText?.let { pendingCopy ->
+        GuardedCopyDialog(
+            onDismiss = { guardedCopyText = null },
+            onCopyAnyway = {
+                clipboardManager.setText(AnnotatedString(pendingCopy))
+                guardedCopyText = null
+                coroutineScope.launch { snackbarHostState.showSnackbar("Copied to clipboard") }
+            }
+        )
+    }
+    pendingRiskKind?.let { kind ->
+        val settings = SettingsRepository(context)
+        val consentReady = settings.feedbackUploadEnabled && settings.feedbackConsentAcknowledged
+        RiskDecisionDialog(
+            kind = kind,
+            contribute = contributeRedacted,
+            consentAllowsUpload = consentReady,
+            onContributeChange = { contributeRedacted = it },
+            onDismiss = {
+                pendingRiskKind = null
+                contributeRedacted = false
+            },
+            onSave = {
+                val loaded = message
+                val decision = when (kind) {
+                    RiskWarningPolicy.DecisionKind.REPORT_SCAM ->
+                        RiskWarningPolicy.reportScam(loaded?.phishScore)
+                    RiskWarningPolicy.DecisionKind.LOOKS_LEGITIMATE ->
+                        RiskWarningPolicy.looksLegitimate()
+                }
+                val optedIn = contributeRedacted
+                val uploadsOn = settings.feedbackUploadEnabled
+                val acked = settings.feedbackConsentAcknowledged
+                pendingRiskKind = null
+                contributeRedacted = false
+                if (loaded != null) {
+                    viewModel.applyRiskDecision(
+                        decision = decision,
+                        contributeRedacted = optedIn,
+                        uploadEnabled = uploadsOn,
+                        consentAcknowledged = acked
+                    ) { saved ->
+                        val queued = saved && RiskWarningPolicy.mayQueueRedactedUpload(
+                            optedIn = optedIn,
+                            uploadEnabled = uploadsOn,
+                            consentAcknowledged = acked
+                        )
+                        coroutineScope.launch {
+                            snackbarHostState.showSnackbar(
+                                when {
+                                    !saved -> "Could not save that choice. Try again."
+                                    queued -> "Saved on this phone and queued as a redacted upload."
+                                    optedIn -> "Saved on this phone. Redacted uploads are off, so nothing was sent."
+                                    else -> "Saved on this phone."
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        )
+    }
 }
 
 private data class ReportIssueOption(
@@ -520,6 +638,11 @@ private val reportIssueOptions = listOf(
         title = "Should not be scam",
         description = "This message should not be marked as a scam.",
         correctionKind = "not_phishing"
+    ),
+    ReportIssueOption(
+        title = "Missing from Upcoming",
+        description = "This bill or pre-debit notice was missed.",
+        correctionKind = "missed_reminder"
     )
 )
 

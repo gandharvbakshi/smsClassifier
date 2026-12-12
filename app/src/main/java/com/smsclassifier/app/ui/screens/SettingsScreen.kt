@@ -92,6 +92,42 @@ fun SettingsScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
     val feedbackUploadEnabled by viewModel.feedbackUploadEnabled.collectAsState()
+    var showFeedbackComposer by remember { mutableStateOf(false) }
+    var feedbackText by remember { mutableStateOf("") }
+    if (showFeedbackComposer) {
+        var failed by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showFeedbackComposer = false },
+            title = { Text("Help improve the app") },
+            text = {
+                androidx.compose.material3.OutlinedTextField(
+                    value = feedbackText,
+                    onValueChange = { feedbackText = it.take(1500) },
+                    label = { Text("What happened?") },
+                    placeholder = { Text("What were you trying to do? What went wrong?") },
+                    minLines = 3,
+                    maxLines = 6,
+                    isError = failed,
+                    supportingText = {
+                        Text(if (failed) "Could not open an email app."
+                             else "Leave out OTPs, phone numbers and private messages. Review your note and app version before sending.")
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(enabled = feedbackText.isNotBlank(), onClick = {
+                    failed = !viewModel.contactDeveloper(feedbackText)
+                    if (!failed) {
+                        feedbackText = ""
+                        showFeedbackComposer = false
+                    }
+                }) { Text("Review in email") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showFeedbackComposer = false }) { Text("Cancel") }
+            }
+        )
+    }
     var showFeedbackConsentDialog by remember { mutableStateOf(false) }
     var deleteConfirm by remember { mutableStateOf(false) }
     var deleteLoading by remember { mutableStateOf(false) }
@@ -156,6 +192,8 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(Spacing.xl)
         ) {
             SettingsSection(title = "General") {
+                Text("New in 1.3  ·  Find texts in folders, check Upcoming and review scam warnings in Protection. Open a message to change its folder or correct a warning.",
+                    modifier = Modifier.padding(16.dp), style = MaterialTheme.typography.bodyMedium)
                 SettingsRow(
                     icon = Icons.Default.Phone,
                     title = "Default SMS app",
@@ -319,7 +357,7 @@ fun SettingsScreen(
                     subtitle = if (proActive) {
                         "Annual Pro is active on this device"
                     } else {
-                        "Annual subscription for scam warnings and deeper risk analysis"
+                        "Extra cloud checks for suspicious messages and links. Local warnings stay free."
                     },
                     trailing = {
                         if (proActive) {
@@ -341,13 +379,17 @@ fun SettingsScreen(
                 )
             }
 
+            SettingsSection(title = "Backup and switching") {
+                com.smsclassifier.app.recovery.RecoveryTools(com.smsclassifier.app.data.AppDatabase.getDatabase(context))
+            }
+
             SettingsSection(title = "Help") {
                 SettingsRow(
                     icon = Icons.Default.Email,
                     title = "Contact developer",
                     subtitle = "Feedback, bug reports, and ideas",
                     trailing = {
-                        FilledTonalButton(onClick = { viewModel.contactDeveloper() }) {
+                        FilledTonalButton(onClick = { showFeedbackComposer = true }) {
                             Text("Email")
                         }
                     }

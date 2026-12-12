@@ -35,7 +35,7 @@ fun FlaggedScreen(
         modifier = modifier,
         topBar = {
             Column {
-                TopAppBar(title = { Text("Flagged") })
+                TopAppBar(title = { Text("Protection") })
                 BulkDeleteControls(selection, viewModel.bulkDelete, canSelect = pagingItems.itemCount > 0)
             }
         }
@@ -46,6 +46,15 @@ fun FlaggedScreen(
                 .padding(padding),
             contentPadding = PaddingValues(vertical = 6.dp)
         ) {
+            item {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp)) {
+                    Text("Suspicious messages", style = androidx.compose.material3.MaterialTheme.typography.titleMedium)
+                    Text("A warning can be wrong. Even without one, verify requests through the official app before sharing details or sending money.",
+                        style = androidx.compose.material3.MaterialTheme.typography.bodyMedium)
+                    if (pagingItems.itemCount == 0 && pagingItems.loadState.refresh is androidx.paging.LoadState.NotLoading)
+                        Text("No messages flagged yet.", Modifier.padding(top = 12.dp))
+                }
+            }
             items(
                 count = pagingItems.itemCount,
                 key = pagingItems.itemKey { it.id }

@@ -46,8 +46,11 @@ fun MessageBubble(
     val clipboardManager = LocalClipboardManager.current
     val isSent = message.type == 2
 
-    val otpCode = remember(message.id, message.body, message.sender, message.isOtp, message.userCorrected) {
+    val otpCode = remember(message) {
         ClassificationUtils.extractOtpForCopy(message)
+    }
+    val reviewFirst = remember(message) {
+        !isSent && com.smsclassifier.app.util.ReplyPolicy.requiresConfirmation(message)
     }
     val otpPresentation = otpCode?.let { OtpIntentResolver.resolve(message) }
 
@@ -79,6 +82,12 @@ fun MessageBubble(
                     )
                     .padding(horizontal = 14.dp, vertical = 10.dp)
             ) {
+                if (!isSent) {
+                    ClassificationUtils.riskBadgeType(message)?.let { badge ->
+                        com.smsclassifier.app.ui.badges.ClassificationBadge(type = badge)
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+                }
                 if (otpCode != null && !isSent) {
                     OtpHighlight(
                         otpCode = otpCode,
@@ -125,7 +134,7 @@ fun MessageBubble(
                         }
                     )
                 }
-                DropdownMenuItem(
+                if (!reviewFirst) DropdownMenuItem(
                     text = { Text("Copy message") },
                     leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
                     onClick = {
@@ -134,7 +143,7 @@ fun MessageBubble(
                         showMenu = false
                     }
                 )
-                if (onForward != null) {
+                if (onForward != null && !reviewFirst) {
                     DropdownMenuItem(
                         text = { Text("Forward") },
                         leadingIcon = { Icon(Icons.Default.Forward, null) },
@@ -143,7 +152,7 @@ fun MessageBubble(
                 }
                 if (onReport != null) {
                     DropdownMenuItem(
-                        text = { Text("Report classification") },
+                        text = { Text(if (reviewFirst) "Review warning" else "Details and actions") },
                         leadingIcon = { Icon(Icons.Default.Report, null) },
                         onClick = {
                             AppContainer.telemetry.logEvent(

@@ -11,9 +11,8 @@ object LinkInteractionPolicy {
         messageBody: String
     ): Boolean {
         if (scamLikely) return false
-        // Messages classified before link verdict persistence retain the
-        // behavior users already had. New classifications always store JSON.
-        if (linkVerdictsJson == null) return true
+        // A legacy row may have no verdicts at all. Never activate an unchecked URL.
+        if (linkVerdictsJson == null) return false
         val verdicts = runCatching {
             Json.decodeFromString<List<LinkVerdict>>(linkVerdictsJson)
         }.getOrElse { return false }

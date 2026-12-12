@@ -22,7 +22,8 @@ object ReplyPolicy {
     }
 
     fun requiresConfirmation(message: MessageEntity): Boolean =
-        ClassificationUtils.detailRiskLevel(message) != ClassificationUtils.RiskLevel.LOW
+        ClassificationUtils.requiresCaution(message) ||
+            (message.type == 1 && !message.riskCorrected && ArrivalRisk.reason(message.body) != null)
 
     /**
      * Eligible phone senders open the composer. Flagged or suspicious messages

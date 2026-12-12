@@ -1,4 +1,5 @@
-v1.2.33 - Try SMS Classifier before switching
-- Copy a sample OTP and explore a scam warning before choosing your default SMS app.
-- Go straight to your inbox after you switch. You can try Pro after your first message is classified.
-- Tap a personal text notification to open the conversation, or tap Reply to start typing. OTPs and risky texts still open with their details.
+v1.3.0 - A calmer inbox and earlier scam warnings
+- Find personal messages, transactions and promotions in folders. Pin a chat or star a message.
+- Review suspicious texts with on-device warnings and practical next steps.
+- See supported bill and pre-debit notices in Upcoming and choose when to be reminded.
+- Basic reminders and local warnings stay free. Pro adds optional cloud checks.

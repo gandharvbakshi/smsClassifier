@@ -13,13 +13,18 @@ import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.BuildConfig
 import com.smsclassifier.app.data.AppDatabase
 import com.smsclassifier.app.data.SettingsRepository
-import com.smsclassifier.app.feedback.FeedbackRequest
+import com.smsclassifier.app.feedback.FeedbackPayloadPolicy
 import com.smsclassifier.app.feedback.FeedbackUploader
 import com.smsclassifier.app.util.AppLog
-import com.smsclassifier.app.util.SmsRedactor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+object FeedbackUploadRules {
+    const val PENDING_BATCH = 50
+
+    fun needsAnotherDrainPass(fetchedCount: Int): Boolean = fetchedCount >= PENDING_BATCH
+}
 
 class FeedbackUploadWorker(
     context: Context,
@@ -29,57 +34,68 @@ class FeedbackUploadWorker(
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         try {
             val settings = SettingsRepository(applicationContext)
-            if (!settings.feedbackUploadEnabled) {
+            if (!settings.feedbackUploadEnabled || !settings.feedbackConsentAcknowledged) {
                 AppLog.d(TAG, "Skipping feedback upload — toggle disabled")
                 return@withContext Result.success()
             }
             val database = AppDatabase.getDatabase(applicationContext)
             val dao = database.misclassificationLogDao()
-            val pending = dao.getPendingUpload(PENDING_BATCH)
-            if (pending.isEmpty()) {
-                AppLog.d(TAG, "No pending misclassification uploads")
-                return@withContext Result.success()
-            }
-            AppLog.d(TAG, "Processing ${pending.size} pending feedback uploads")
             val uploader = FeedbackUploader()
             val installId = settings.installId
-            var anyFailure = false
-            val now = System.currentTimeMillis()
             val versionCode = BuildConfig.VERSION_CODE
             val versionName = BuildConfig.VERSION_NAME
+            val attempted = mutableSetOf<Long>()
+            var anyFailure = false
             var uploadedCount = 0
             var failedCount = 0
-            for (row in pending) {
-                val bodyLimited = row.body.take(BODY_MAX_LEN)
-                val redactedBody = SmsRedactor.redactForTraining(bodyLimited, installId)
-                val redactedSender = SmsRedactor.redactSenderForTraining(row.sender, installId)
-                val req = FeedbackRequest(
-                    installId = installId,
-                    firebaseUid = null,
-                    appVersionCode = versionCode,
-                    appVersionName = versionName,
-                    sender = redactedSender,
-                    body = redactedBody,
-                    bodyRedactionScheme = SmsRedactor.TRAINING_REDACTION_SCHEME,
-                    predictedIsOtp = row.predictedIsOtp,
-                    predictedOtpIntent = row.predictedOtpIntent,
-                    correctedOtpIntent = row.correctedOtpIntent,
-                    predictedIsPhishing = row.predictedIsPhishing,
-                    predictedPhishScore = row.predictedPhishScore,
-                    userCorrection = row.userNote,
-                    userNote = null,
-                    clientCreatedAt = row.createdAt,
-                    feedbackKind = row.feedbackKind
-                )
-                val result = uploader.upload(req)
-                if (result.isSuccess) {
-                    dao.markUploaded(row.id, now)
-                    uploadedCount++
-                } else {
-                    dao.markUploadAttempt(row.id, now)
-                    failedCount++
-                    anyFailure = true
+            while (!anyFailure) {
+                if (!settings.feedbackUploadEnabled || !settings.feedbackConsentAcknowledged) {
+                    break
                 }
+                val pending = dao.getPendingUpload(FeedbackUploadRules.PENDING_BATCH)
+                if (pending.isEmpty()) break
+                if (pending.all { it.id in attempted }) {
+                    anyFailure = true
+                    break
+                }
+                for (row in pending) {
+                    if (!attempted.add(row.id)) continue
+                    val message = runCatching { database.messageDao().getById(row.messageId) }.getOrNull()
+                    val request = FeedbackPayloadPolicy.buildMisclassificationRequest(
+                        installId = installId,
+                        appVersionCode = versionCode,
+                        appVersionName = versionName,
+                        reportId = row.id,
+                        messageId = row.messageId,
+                        sender = row.sender,
+                        body = row.body,
+                        createdAt = row.createdAt,
+                        feedbackKind = row.feedbackKind,
+                        predictedIsOtp = row.predictedIsOtp,
+                        predictedOtpIntent = row.predictedOtpIntent,
+                        correctedOtpIntent = row.correctedOtpIntent,
+                        predictedIsPhishing = row.predictedIsPhishing,
+                        predictedPhishScore = row.predictedPhishScore,
+                        linkVerdictsJson = message?.linkVerdictsJson,
+                        reasonsJson = message?.reasonsJson
+                    )
+                    val now = System.currentTimeMillis()
+                    if (!settings.feedbackUploadEnabled || !settings.feedbackConsentAcknowledged) {
+                        return@withContext Result.success()
+                    }
+                    val result = uploader.upload(request)
+                    if (result.isSuccess) {
+                        dao.markUploaded(row.id, now)
+                        uploadedCount++
+                    } else {
+                        dao.markUploadAttempt(row.id, now)
+                        failedCount++
+                        anyFailure = true
+                    }
+                }
+                if (anyFailure) break
+                if (!FeedbackUploadRules.needsAnotherDrainPass(pending.size)) break
+                if (dao.countPendingUpload() == 0) break
             }
             AppContainer.telemetry.logEvent(
                 "feedback_upload_result",
@@ -99,8 +115,6 @@ class FeedbackUploadWorker(
     companion object {
         private const val TAG = "FeedbackUploadWorker"
         private const val WORK_NAME = "feedback_upload"
-        private const val PENDING_BATCH = 50
-        private const val BODY_MAX_LEN = 4000
 
         fun enqueue(context: Context) {
             AppLog.d(TAG, "Enqueue feedback upload job")
@@ -113,7 +127,7 @@ class FeedbackUploadWorker(
                 .build()
             WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
                 WORK_NAME,
-                ExistingWorkPolicy.KEEP,
+                ExistingWorkPolicy.APPEND_OR_REPLACE,
                 request
             )
         }

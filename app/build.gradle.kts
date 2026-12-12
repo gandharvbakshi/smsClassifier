@@ -32,8 +32,8 @@ android {
         applicationId = "com.smsclassifier.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 58
-        versionName = "1.2.33"
+        versionCode = 59
+        versionName = "1.3.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -213,7 +213,7 @@ dependencies {
 //   - resolutionStrategy: IGNORE (does not call Play during `assembleRelease`
 //     or `bundleRelease`). Bump `versionCode` in this file before each upload
 //     if Play already has that code. For auto versionCode from the store, use
-//     AUTO after enabling Android Publisher API — see RELEASE_AUTOPUBLISH_SETUP.md
+//     AUTO after enabling Android Publisher API â€” see RELEASE_AUTOPUBLISH_SETUP.md
 //
 // Override the track per-build: `./gradlew publishReleaseBundle --track=beta`
 // ---------------------------------------------------------------------------

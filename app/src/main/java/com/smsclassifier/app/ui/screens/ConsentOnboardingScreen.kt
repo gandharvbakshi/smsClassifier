@@ -296,7 +296,7 @@ private fun DefaultSmsStep(
         )
         Text(
             text = when {
-                !isDefaultSmsApp -> "After you confirm SMS Classifier, setup will finish and open your inbox."
+                !isDefaultSmsApp -> "Your existing SMS stay on this phone. RCS chats do not transfer and MMS support is limited. Switch back in Android Settings under Default apps at any time."
                 rolePrompted -> "Setup complete. Opening your inbox."
                 else -> "SMS Classifier is ready. Select Open inbox to continue."
             },

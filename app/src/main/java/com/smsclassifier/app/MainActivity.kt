@@ -479,6 +479,27 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        composable("upcoming") {
+                            com.smsclassifier.app.upcoming.UpcomingScreen(
+                                database = database,
+                                onOpen = { id -> navController.navigate("detail/$id") },
+                                onFeedback = { message, kind ->
+                                    lifecycleScope.launch {
+                                        try {
+                                            com.smsclassifier.app.upcoming.saveReminderFeedback(
+                                                applicationContext, database, message, kind
+                                            )
+                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                            throw e
+                                        } catch (_: Exception) {
+                                            android.widget.Toast.makeText(applicationContext,
+                                                "Couldn’t save this report. Please retry.", android.widget.Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
                         composable("flagged") {
                             val flaggedVm: InboxViewModel = viewModel(
                                 factory = InboxViewModelFactory(database)

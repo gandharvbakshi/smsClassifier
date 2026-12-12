@@ -42,6 +42,17 @@ data class MessageEntity(
     val linkVerdictsJson: String? = null, // JSON array of cloud URL reputation verdicts
     val reviewed: Boolean = false,
     val userCorrected: Boolean = false,
+    @androidx.room.ColumnInfo(defaultValue = "0") val starred: Boolean = false,
+    @androidx.room.ColumnInfo(defaultValue = "0") val riskCorrected: Boolean = false,
+    @androidx.room.ColumnInfo(defaultValue = "0") val otpCorrected: Boolean = false,
+    val folder: String? = null,
     val version: Int = 1 // Schema version for migrations
 )
 
+
+@Entity(tableName = "sender_prefs")
+data class SenderPrefs(
+    @PrimaryKey val sender: String,
+    val folder: String? = null,
+    val pinned: Boolean = false
+)

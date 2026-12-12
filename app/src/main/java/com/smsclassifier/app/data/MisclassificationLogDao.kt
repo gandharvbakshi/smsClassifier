@@ -22,12 +22,16 @@ interface MisclassificationLogDao {
 
     @Query(
         "SELECT * FROM misclassification_logs WHERE uploaded = 0 " +
-            "ORDER BY createdAt ASC LIMIT :limit"
+            "ORDER BY uploadAttempts ASC, createdAt ASC, id ASC LIMIT :limit"
     )
     suspend fun getPendingUpload(limit: Int): List<MisclassificationLogEntity>
 
+    @Query("SELECT COUNT(*) FROM misclassification_logs WHERE uploaded = 0")
+    suspend fun countPendingUpload(): Int
+
     @Query(
-        "UPDATE misclassification_logs SET uploaded = 1, lastUploadAttemptAt = :ts WHERE id = :id"
+        "UPDATE misclassification_logs SET uploaded = 1, lastUploadAttemptAt = :ts " +
+            "WHERE id = :id AND uploaded = 0"
     )
     suspend fun markUploaded(id: Long, ts: Long)
 

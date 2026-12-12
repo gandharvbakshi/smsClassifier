@@ -2,6 +2,7 @@ package com.smsclassifier.app.work
 
 import com.smsclassifier.app.classification.Prediction
 import com.smsclassifier.app.data.MessageEntity
+import com.smsclassifier.app.util.ArrivalRisk
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -183,12 +184,150 @@ class ClassificationWorkerPolicyTest {
     }
 
     @Test
+    fun absentOrWeakerCloudKeepsLocalArrivalReasonAndScore() {
+        val localReason = ClassificationWorkerPolicy.reasonsJson(
+            listOf(ArrivalRisk.SHARE_CODE)
+        )
+        val message = baseMessage().copy(
+            isPhishing = true,
+            phishScore = ArrivalRisk.SCORE,
+            reasonsJson = localReason,
+            linkVerdictsJson = "[{\"status\":\"unsafe\"}]"
+        )
+        val weaker = Prediction(
+            isOtp = true,
+            otpIntent = "APP_LOGIN_OTP",
+            isPhishing = false,
+            phishScore = 0.2f,
+            reasons = listOf("cloud low")
+        )
+
+        val offline = ClassificationWorkerPolicy.updatedMessage(message, weaker, usedServerResult = false)
+        val cloud = ClassificationWorkerPolicy.updatedMessage(message, weaker, usedServerResult = true)
+
+        listOf(offline, cloud).forEach { updated ->
+            assertEquals(true, updated.isPhishing)
+            assertEquals(ArrivalRisk.SCORE, updated.phishScore ?: -1f, 0.0001f)
+            assertEquals(localReason, updated.reasonsJson)
+        }
+        assertEquals("[{\"status\":\"unsafe\"}]", offline.linkVerdictsJson)
+        assertEquals(true, cloud.isOtp)
+        assertEquals("APP_LOGIN_OTP", cloud.otpIntent)
+    }
+
+    @Test
+    fun strongerCloudReplacesLocalArrivalScore() {
+        val message = baseMessage().copy(
+            isPhishing = true,
+            phishScore = ArrivalRisk.SCORE,
+            reasonsJson = ClassificationWorkerPolicy.reasonsJson(listOf(ArrivalRisk.SHARE_CODE))
+        )
+        val updated = ClassificationWorkerPolicy.updatedMessage(
+            message = message,
+            prediction = Prediction(
+                isOtp = false,
+                otpIntent = null,
+                isPhishing = true,
+                phishScore = 0.97f,
+                reasons = listOf("Cloud confirmed a risky link")
+            ),
+            usedServerResult = true
+        )
+
+        assertEquals(true, updated.isPhishing)
+        assertEquals(0.97f, updated.phishScore ?: -1f, 0.0001f)
+        assertEquals(
+            ClassificationWorkerPolicy.reasonsJson(listOf("Cloud confirmed a risky link")),
+            updated.reasonsJson
+        )
+    }
+
+    @Test
+    fun equalCloudScoreKeepsLocalArrivalReason() {
+        val localReason = ClassificationWorkerPolicy.reasonsJson(listOf(ArrivalRisk.PRIZE_CLAIM))
+        val updated = ClassificationWorkerPolicy.updatedMessage(
+            message = baseMessage().copy(
+                isPhishing = true,
+                phishScore = ArrivalRisk.SCORE,
+                reasonsJson = localReason
+            ),
+            prediction = Prediction(
+                isOtp = false,
+                otpIntent = null,
+                isPhishing = true,
+                phishScore = ArrivalRisk.SCORE,
+                reasons = listOf("different cloud wording")
+            ),
+            usedServerResult = true
+        )
+
+        assertEquals(localReason, updated.reasonsJson)
+        assertEquals(ArrivalRisk.SCORE, updated.phishScore ?: -1f, 0.0001f)
+    }
+
+    @Test
+    fun failedBackfillKeepsArrivalReason() {
+        val localReason = ClassificationWorkerPolicy.reasonsJson(listOf(ArrivalRisk.PARCEL_FEE))
+        val failed = ClassificationWorkerPolicy.failedMessage(
+            baseMessage().copy(
+                isOtp = true,
+                isPhishing = true,
+                phishScore = ArrivalRisk.SCORE,
+                reasonsJson = localReason
+            ),
+            "offline"
+        )
+
+        assertEquals(true, failed.isPhishing)
+        assertEquals(true, failed.isOtp)
+        assertEquals(localReason, failed.reasonsJson)
+        assertEquals(ArrivalRisk.SCORE, failed.phishScore ?: -1f, 0.0001f)
+    }
+
+    @Test
+    fun arrivalRowStaysPendingUntilOtpAndReviewAreFilled() {
+        val arrival = baseMessage().copy(
+            isPhishing = true,
+            phishScore = ArrivalRisk.SCORE,
+            reasonsJson = ClassificationWorkerPolicy.reasonsJson(listOf(ArrivalRisk.SHARE_CODE)),
+            reviewed = false,
+            isOtp = null
+        )
+        assertTrue(ClassificationWorkerPolicy.needsClassification(arrival))
+
+        val done = arrival.copy(isOtp = false, reviewed = true)
+        assertFalse(ClassificationWorkerPolicy.needsClassification(done))
+        assertFalse(ClassificationWorkerPolicy.needsClassification(done.copy(userCorrected = true, isOtp = null)))
+    }
+
+    @Test
+    fun arrivalClassificationUsesASeparateWorkName() {
+        assertEquals("classify_sms", ClassificationWorkerPolicy.workName(0L))
+        assertEquals("classify_sms_arrival", ClassificationWorkerPolicy.workName(12L))
+        assertFalse(
+            ClassificationWorkerPolicy.workName(0L) == ClassificationWorkerPolicy.workName(12L)
+        )
+    }
+
+    @Test
     fun reasonsJsonEscapesQuotesAndBackslashes() {
         val json = ClassificationWorkerPolicy.reasonsJson(
             listOf("Cloud said \"busy\"", "path C:\\tmp")
         )
 
         assertEquals("[\"Cloud said \\\"busy\\\"\",\"path C:\\\\tmp\"]", json)
+    }
+
+    @Test
+    fun incompleteBackfillKeepsWarningAndFailedBackfillKeepsOtp() {
+        val previous = baseMessage().copy(isOtp = true, isPhishing = true, phishScore = 0.9f)
+        val incomplete = Prediction(isOtp = true, otpIntent = null, isPhishing = null, phishScore = null)
+        val result = ClassificationWorkerPolicy.updatedMessage(previous, incomplete, true)
+        assertEquals(true, result.isPhishing)
+        val failed = ClassificationWorkerPolicy.failedMessage(previous, "offline")
+        assertEquals(true, failed.isPhishing)
+        assertEquals(true, failed.isOtp)
+        assertFalse(matchesUnclassifiedPredicate(failed))
     }
 
     private fun baseMessage(): MessageEntity {

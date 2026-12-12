@@ -168,7 +168,7 @@ class ClassificationUtilsTest {
         assertFalse(corrected.isPhishing ?: true)
         assertEquals(0f, corrected.phishScore ?: -1f, 0f)
         assertNull(corrected.reasonsJson)
-        assertEquals("Very low", ClassificationUtils.riskSummary(corrected))
+        assertEquals("User correction", ClassificationUtils.riskSummary(corrected))
     }
 
     @Test
@@ -192,7 +192,7 @@ class ClassificationUtilsTest {
 
         assertTrue(reasons.contains("Contains a short OTP that expires soon"))
         assertTrue(reasons.contains("Wording matches a login or payment OTP"))
-        assertTrue(reasons.contains("Sent from a registered sender ID"))
+        assertTrue(reasons.contains("Sender resembles a business ID"))
     }
 
     @Test
@@ -208,7 +208,7 @@ class ClassificationUtilsTest {
             emptyList()
         )
 
-        assertTrue(reasons.contains("Reads like a normal transaction alert"))
+        assertTrue(reasons.contains("Contains a transaction amount"))
         assertTrue(reasons.contains("Does not look like an OTP request"))
     }
 
@@ -231,7 +231,36 @@ class ClassificationUtilsTest {
 
         assertFalse(reasons.contains("Contains a short OTP that expires soon"))
         assertFalse(reasons.contains("Wording matches a login or payment OTP"))
-        assertTrue(reasons.contains("Reads like a normal transaction alert"))
+        assertTrue(reasons.contains("Contains transaction or promotional wording"))
+    }
+
+    @Test
+    fun incompleteOrInvalidRiskNeverReassures() {
+        for (msg in listOf(
+            baseMessage(isPhishing = null, phishScore = null),
+            baseMessage(isPhishing = false, phishScore = null),
+            baseMessage(isPhishing = null, phishScore = 0f),
+            baseMessage(phishScore = Float.NaN), baseMessage(phishScore = -1f)
+        )) {
+            assertEquals("Not checked", ClassificationUtils.riskSummary(msg))
+            assertNull(ClassificationUtils.riskBadgeType(msg))
+            assertTrue(ClassificationUtils.plainReasons(msg, listOf("Registered sender")).isEmpty())
+            assertFalse(ReplyPolicy.requiresConfirmation(msg))
+        }
+    }
+
+    @Test
+    fun threadDetailAndReplyUseTheSameWarnings() {
+        for ((score, expected) in listOf(
+            0.299f to ClassificationUtils.RiskLevel.LOW, 0.3f to ClassificationUtils.RiskLevel.MEDIUM,
+            0.59f to ClassificationUtils.RiskLevel.MEDIUM, 0.6f to ClassificationUtils.RiskLevel.HIGH
+        )) {
+            val msg = baseMessage(phishScore = score)
+            assertEquals(expected, ClassificationUtils.detailRiskLevel(msg))
+            assertEquals(expected, ClassificationUtils.riskLevelForThread(msg))
+            assertEquals(score >= 0.3f, ReplyPolicy.requiresConfirmation(msg))
+        }
+        assertTrue(ClassificationUtils.isScamLikely(baseMessage(isPhishing = true, phishScore = null)))
     }
 
     private fun baseMessage(

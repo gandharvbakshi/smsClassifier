@@ -50,14 +50,12 @@ fun ConversationItem(
     contactPhotoUri: Uri? = null,
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
+    compact: Boolean = false,
+    pinned: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val nameToShow = displayName ?: SenderNameResolver.resolve(thread.address)
     val isUnread = thread.unreadCount > 0
-    val latestMessage = thread.latestMessage
-    val latestOtpCode = latestMessage?.let { ClassificationUtils.extractOtpForCopy(it) }
-    val otpPresentation = latestMessage?.takeIf { latestOtpCode != null }
-        ?.let { OtpIntentResolver.resolve(it) }
     val risk = ClassificationUtils.riskLevelForThread(thread.latestMessage)
     val accentColor = when (risk) {
         ClassificationUtils.RiskLevel.HIGH -> MaterialTheme.colorScheme.error
@@ -101,7 +99,7 @@ fun ConversationItem(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = nameToShow,
+                        text = (if (pinned) "Pinned · " else "") + nameToShow,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = if (isUnread) FontWeight.Bold else FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface,
@@ -129,23 +127,21 @@ fun ConversationItem(
 
                 Spacer(modifier = Modifier.height(2.dp))
 
-                if (otpPresentation != null) {
-                    OtpPurposeLabel(presentation = otpPresentation)
-                    OtpSafetyLine(presentation = otpPresentation)
-                    Spacer(modifier = Modifier.height(2.dp))
+                if (risk == ClassificationUtils.RiskLevel.HIGH) {
+                    Text("Suspicious  ·  Review first", color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelLarge)
                 }
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = thread.snippet,
-                        style = MaterialTheme.typography.bodyMedium,
+                        text = (if (thread.latestMessage?.starred == true) "★  " else "") + thread.snippet,
+                        style = MaterialTheme.typography.bodyLarge,
                         color = if (isUnread) MaterialTheme.colorScheme.onSurface
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = if (isUnread) FontWeight.Medium else FontWeight.Normal,
-                        maxLines = 2,
+                        maxLines = if (compact) 1 else 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
@@ -168,16 +164,14 @@ fun ConversationItem(
                     }
                 }
 
-                latestMessage?.let { message ->
-                    val showRiskBadge = message.isPhishing == true ||
-                        (message.phishScore ?: 0f) >= 0.3f
-                    if (showRiskBadge) {
+                thread.latestMessage?.takeUnless { risk == ClassificationUtils.RiskLevel.HIGH }?.let { message ->
+                    ClassificationUtils.riskBadgeType(message)?.let { badge ->
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            ClassificationBadge(type = ClassificationUtils.riskBadgeType(message))
+                            ClassificationBadge(type = badge)
                         }
                     }
                 }

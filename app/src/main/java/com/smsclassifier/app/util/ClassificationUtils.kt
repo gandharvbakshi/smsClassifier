@@ -32,38 +32,43 @@ object ClassificationUtils {
     }
 
     fun isOtpEffective(message: MessageEntity): Boolean {
-        if (message.userCorrected) return message.isOtp == true
+        if (message.otpCorrected || (message.userCorrected && !message.riskCorrected)) return message.isOtp == true
         if (message.isOtp != true) return false
         // Even if the model says yes, trust an explicit heuristic veto.
         if (isHeuristicVeto(message.body, message.sender)) return false
         return true
     }
 
-    fun riskBadgeType(message: MessageEntity): BadgeType {
-        val phishScore = message.phishScore ?: 0f
-        return when {
-            message.isPhishing == true || phishScore >= 0.6f -> BadgeType.PHISHING
-            phishScore in 0.3f..0.6f -> BadgeType.SUSPICIOUS
-            isOtpEffective(message) && phishScore < 0.3f -> BadgeType.SAFE
-            else -> BadgeType.SAFE
-        }
+    fun riskBadgeType(message: MessageEntity): BadgeType? = when (detailRiskLevel(message)) {
+        RiskLevel.HIGH -> BadgeType.PHISHING
+        RiskLevel.MEDIUM -> BadgeType.SUSPICIOUS
+        else -> null
     }
 
-    fun riskSummary(message: MessageEntity): String {
-        return when (detailRiskLevel(message)) {
-            RiskLevel.HIGH -> "High"
-            RiskLevel.MEDIUM -> "Be careful"
-            else -> "Very low"
-        }
+    fun riskSummary(message: MessageEntity): String = when (detailRiskLevel(message)) {
+        RiskLevel.HIGH -> "High"
+        RiskLevel.MEDIUM -> "Be careful"
+        RiskLevel.LOW -> "Low"
+        RiskLevel.NONE -> if (message.riskCorrected || (message.userCorrected && !message.otpCorrected)) "User correction" else "Not checked"
     }
 
+    // Local OTP sorting, a correction or an incomplete response cannot certify safety.
+    // Preserve explicit warnings even when the other field is missing.
     fun detailRiskLevel(message: MessageEntity): RiskLevel {
-        val phishScore = message.phishScore ?: 0f
+        val score = message.phishScore
         return when {
-            message.isPhishing == true || phishScore >= 0.6f -> RiskLevel.HIGH
-            phishScore >= 0.3f -> RiskLevel.MEDIUM
+            message.isPhishing == true -> RiskLevel.HIGH
+            score == null || score !in 0f..1f -> RiskLevel.NONE
+            score >= 0.6f -> RiskLevel.HIGH
+            score >= 0.3f -> RiskLevel.MEDIUM
+            message.isPhishing != false || message.riskCorrected || (message.userCorrected && !message.otpCorrected) -> RiskLevel.NONE
             else -> RiskLevel.LOW
         }
+    }
+
+    fun requiresCaution(message: MessageEntity): Boolean = when (detailRiskLevel(message)) {
+        RiskLevel.HIGH, RiskLevel.MEDIUM -> true
+        else -> false
     }
 
     fun isScamLikely(message: MessageEntity): Boolean = detailRiskLevel(message) == RiskLevel.HIGH
@@ -90,6 +95,7 @@ object ClassificationUtils {
     }
 
     fun plainReasons(message: MessageEntity, rawReasons: List<String>): List<String> {
+        if (detailRiskLevel(message) == RiskLevel.NONE) return emptyList()
         val mapped = rawReasons.mapNotNull { plainReason(it) }
             .filter { isOtpEffective(message) || !it.isOtpReason() }
             .distinct()
@@ -125,7 +131,7 @@ object ClassificationUtils {
                 text.contains("registered") ||
                 text.contains("recognised sender") ||
                 text.contains("sender id") ->
-                "Sent from a registered sender ID"
+                "Sender resembles a business ID"
             text.contains("no url") ->
                 "No links asking you to act"
             text.contains("shortened url") ||
@@ -144,7 +150,7 @@ object ClassificationUtils {
             text.contains("transaction/marketing context") ||
                 text.contains("transaction") ||
                 text.contains("marketing") ->
-                "Reads like a normal transaction alert"
+                "Contains transaction or promotional wording"
             text.contains("insufficient otp context") ->
                 "Does not look like an OTP request"
             text.contains("error") ||
@@ -159,7 +165,7 @@ object ClassificationUtils {
     private fun defaultPlainReasons(message: MessageEntity): List<String> {
         val body = message.body.lowercase()
         return when {
-            isScamLikely(message) -> buildList {
+            requiresCaution(message) -> buildList {
                 if (body.contains("bit.ly") || body.contains("tinyurl")) {
                     add("Hidden link - you cannot see where it goes")
                 } else if (URL_REGEX.containsMatchIn(message.body)) {
@@ -171,17 +177,17 @@ object ClassificationUtils {
                 if (Regex("\\b(urgent|deadline|limited|midnight|expire|blocked)\\b").containsMatchIn(body)) {
                     add("Pushes you to act before a deadline")
                 }
-                if (isEmpty()) add("Wording is unusual for a trusted sender")
             }
             isOtpEffective(message) -> buildList {
                 add("Contains a short OTP that expires soon")
                 if (humanizeIntent(message.otpIntent) != null) {
                     add("Wording matches a login or payment OTP")
                 }
-                add("Sender ID matches the message context")
             }
             else -> buildList {
-                add("Reads like a normal transaction alert")
+                if (AMOUNT_CONTEXT_REGEX.containsMatchIn(message.body)) {
+                    add("Contains a transaction amount")
+                }
                 if (!URL_REGEX.containsMatchIn(message.body)) {
                     add("No links asking you to act")
                 }
@@ -197,13 +203,8 @@ object ClassificationUtils {
 
     enum class RiskLevel { NONE, LOW, MEDIUM, HIGH }
 
-    fun riskLevelForThread(latest: MessageEntity?): RiskLevel = when {
-        latest == null -> RiskLevel.NONE
-        latest.isPhishing == true -> RiskLevel.HIGH
-        (latest.phishScore ?: 0f) >= 0.5f -> RiskLevel.MEDIUM
-        (latest.phishScore ?: 0f) >= 0.3f -> RiskLevel.LOW
-        else -> RiskLevel.NONE
-    }
+    fun riskLevelForThread(latest: MessageEntity?): RiskLevel =
+        latest?.let(::detailRiskLevel) ?: RiskLevel.NONE
 
     fun sensitivityType(message: MessageEntity): SensitivityType {
         if (!isOtpEffective(message)) return SensitivityType.NONE
@@ -292,8 +293,10 @@ object ClassificationUtils {
     }
 
     fun extractOtpForCopy(message: MessageEntity): String? {
+        if (requiresCaution(message) || (message.type == 1 && !message.riskCorrected &&
+                ArrivalRisk.reason(message.body) != null)) return null
         val code = extractOtpCode(message.body) ?: return null
-        if (message.userCorrected) return if (message.isOtp == true) code else null
+        if (message.otpCorrected || (message.userCorrected && !message.riskCorrected)) return if (message.isOtp == true) code else null
         return extractOtpForCopy(message.body, message.sender, message.isOtp)
     }
 

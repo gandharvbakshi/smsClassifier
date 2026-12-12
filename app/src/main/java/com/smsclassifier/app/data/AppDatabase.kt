@@ -10,11 +10,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 @Database(
     entities = [
         MessageEntity::class,
+        SenderPrefs::class,
         FeedbackEntity::class,
         MisclassificationLogEntity::class,
         NotificationDebugLogEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -44,11 +45,24 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .build()
                 INSTANCE = instance
                 instance
+            }
+        }
+
+        internal val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN starred INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN riskCorrected INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN otpCorrected INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE messages ADD COLUMN folder TEXT")
+                // Older releases did not record which axis the user edited. Preserve those decisions.
+                db.execSQL("UPDATE messages SET riskCorrected = 1, otpCorrected = 1 WHERE userCorrected = 1")
+                db.execSQL("CREATE TABLE IF NOT EXISTS sender_prefs (sender TEXT NOT NULL PRIMARY KEY, folder TEXT, pinned INTEGER NOT NULL)")
             }
         }
 

@@ -254,25 +254,21 @@ class SettingsViewModel(
         }
     }
     
-    fun contactDeveloper() {
+    fun contactDeveloper(feedback: String): Boolean {
+        val note = feedback.trim()
+        if (note.isBlank()) return false
+        val body = "$note\n\nSMS Classifier " + com.smsclassifier.app.BuildConfig.VERSION_NAME
         val emailIntent = Intent(Intent.ACTION_SENDTO).apply {
             data = Uri.parse("mailto:")
             putExtra(Intent.EXTRA_EMAIL, arrayOf("gandharv@musicaigeneration.com"))
             putExtra(Intent.EXTRA_SUBJECT, "SMS Classifier App - Feedback")
-            putExtra(Intent.EXTRA_TEXT, "Hi,\n\nI'd like to share some feedback about the SMS Classifier app:\n\n")
+            putExtra(Intent.EXTRA_TEXT, body)
         }
-        try {
-            context.startActivity(Intent.createChooser(emailIntent, "Send feedback via email"))
-        } catch (e: Exception) {
-            // If no email app is available, try generic send intent
-            val genericIntent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_EMAIL, arrayOf("gandharv@musicaigeneration.com"))
-                putExtra(Intent.EXTRA_SUBJECT, "SMS Classifier App - Feedback")
-                putExtra(Intent.EXTRA_TEXT, "Hi,\n\nI'd like to share some feedback about the SMS Classifier app:\n\n")
-            }
-            context.startActivity(Intent.createChooser(genericIntent, "Send feedback"))
-        }
+        return runCatching {
+            val chooser = Intent.createChooser(emailIntent, "Send feedback via email")
+            chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(chooser)
+        }.isSuccess
     }
 
     fun refreshDefaultSmsStatus() {

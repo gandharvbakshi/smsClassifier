@@ -57,9 +57,10 @@ fun MessageItem(
     val otpCode = ClassificationUtils.extractOtpForCopy(message)
     val otpPresentation = otpCode?.let { OtpIntentResolver.resolve(message) }
 
-    val isPhish = message.isPhishing == true || (message.phishScore ?: 0f) >= 0.3f
+    val riskBadge = ClassificationUtils.riskBadgeType(message)
     val riskDotColor: Color = when {
-        isPhish -> MaterialTheme.colorScheme.error
+        riskBadge == com.smsclassifier.app.ui.badges.BadgeType.PHISHING -> MaterialTheme.colorScheme.error
+        riskBadge != null -> com.smsclassifier.app.ui.theme.SuspiciousAmber
         otpCode != null -> MaterialTheme.colorScheme.primary
         else -> Color.Transparent
     }
@@ -139,18 +140,14 @@ fun MessageItem(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                val showRisk = isPhish
-
-                if (showRisk || otpCode != null) {
+                if (riskBadge != null || otpCode != null) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (showRisk) {
-                            ClassificationBadge(type = ClassificationUtils.riskBadgeType(message))
-                        }
+                        riskBadge?.let { ClassificationBadge(type = it) }
                         Spacer(modifier = Modifier.weight(1f))
                         if (otpCode != null) {
                             CopyOtpPill(

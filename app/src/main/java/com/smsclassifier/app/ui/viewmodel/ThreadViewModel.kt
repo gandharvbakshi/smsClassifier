@@ -69,15 +69,4 @@ class ThreadViewModel(
     fun refresh(threadId: Long) {
         loadThread(threadId)
     }
-    
-    fun deleteMessage(messageId: Long) {
-        viewModelScope.launch {
-            try {
-                database.messageDao().delete(messageId)
-            } catch (e: Exception) {
-                // Handle error
-            }
-        }
-    }
 }
-

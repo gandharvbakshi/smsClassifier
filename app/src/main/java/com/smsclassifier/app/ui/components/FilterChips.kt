@@ -17,12 +17,6 @@ import androidx.compose.ui.unit.dp
 import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.ui.viewmodel.FilterType
 
-/**
- * Horizontally scrollable filter pills.
- * - Always shows "All".
- * - Other filters appear only when their count > 0 (no empty-state clutter).
- * - Counts shown as " · 163" suffix (or omitted if 0 / null).
- */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun FilterChips(
@@ -32,17 +26,8 @@ fun FilterChips(
     modifier: Modifier = Modifier,
     @Suppress("UNUSED_PARAMETER") filterOrder: List<FilterType> = FilterType.entries.toList()
 ) {
-    val orderedFilters = buildList {
-        add(FilterType.ALL)
-        listOf(
-            FilterType.OTP,
-            FilterType.PHISHING,
-            FilterType.NEEDS_REVIEW,
-            FilterType.GENERAL
-        ).forEach { f ->
-            if ((counts[f] ?: 0) > 0) add(f)
-        }
-    }
+    val orderedFilters = listOf(FilterType.ALL, FilterType.PERSONAL, FilterType.TRANSACTIONS,
+        FilterType.PROMOTIONS, FilterType.STARRED, FilterType.OTP, FilterType.PHISHING)
 
     LazyRow(
         modifier = modifier.fillMaxWidth(),
@@ -50,9 +35,7 @@ fun FilterChips(
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         items(orderedFilters) { filter ->
-            val count = counts[filter] ?: 0
-            val label = filterLabel(filter) +
-                if (count > 0) "  ·  $count" else ""
+            val label = filterLabel(filter)
 
             FilterChip(
                 selected = selectedFilter == filter,
@@ -86,6 +69,11 @@ fun FilterChips(
 }
 
 private fun filterLabel(filter: FilterType): String = when (filter) {
+    FilterType.PERSONAL -> "Personal"
+    FilterType.TRANSACTIONS -> "Transactions"
+    FilterType.PROMOTIONS -> "Promotions"
+    FilterType.STARRED -> "Starred"
+    FilterType.UNREAD -> "Unread"
     FilterType.OTP -> "OTP"
     FilterType.PHISHING -> "Scam"
     FilterType.NEEDS_REVIEW -> "Review"

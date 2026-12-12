@@ -284,3 +284,46 @@ internal fun BulkDeleteRow(
 }
 
 private fun smsCount(count: Int, unit: String): String = "$count $unit${if (count == 1) "" else "s"}"
+
+/** Confirm one immutable SMS snapshot and reuse the provider + Room deletion policy. */
+@Composable
+internal fun SingleSmsDeleteDialog(
+    message: MessageEntity,
+    deletion: BulkSmsDeletion,
+    onDismiss: () -> Unit,
+    onDeleted: () -> Unit
+) {
+    val resolver = LocalContext.current.contentResolver
+    val scope = rememberCoroutineScope()
+    val target = remember(message.id) { SmsDeletionIdentity(message) }
+    var busy by remember(target) { mutableStateOf(false) }
+    var failed by remember(target) { mutableStateOf(false) }
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = { Text("Delete this message?") },
+        text = {
+            Text(if (failed) "Could not verify or delete this message. Check your inbox before retrying."
+                 else "This permanently deletes one SMS from this phone, including the system SMS inbox.")
+        },
+        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text("Cancel") } },
+        confirmButton = {
+            TextButton(enabled = !busy, onClick = {
+                busy = true
+                scope.launch {
+                    try {
+                        val plan = deletion.prepare(resolver, mapOf(target.id to target), conversations = false)
+                        val result = deletion.delete(resolver, plan)
+                        if (result.removed + result.alreadyAbsent == 1 && result.failed == 0) onDeleted()
+                        else failed = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        failed = true
+                    } finally {
+                        busy = false
+                    }
+                }
+            }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+        }
+    )
+}

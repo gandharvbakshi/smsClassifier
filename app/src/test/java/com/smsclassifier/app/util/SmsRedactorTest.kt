@@ -59,6 +59,29 @@ class SmsRedactorTest {
         val masked = SmsRedactor.redactSenderForTraining("+91 9876543210", "install-a")
 
         assertTrue(masked.startsWith("<SENDER:"))
+        assertFalse(masked.contains("9876543210"))
         assertEquals("VM-ICICIT-S", SmsRedactor.redactSenderForTraining("VM-ICICIT-S", "install-a"))
+    }
+
+    @Test
+    fun redact_masksSplitOtpsSecretsAndPaymentIds() {
+        val redacted = SmsRedactor.redactForTraining(
+            "OTP is 847 291. Password hunter2. CVV 123. UPI name@okaxis. PAN ABCDE1234F. " +
+                "https://user:secret@bad.example/pay?otp=999111",
+            "install-a"
+        )
+
+        assertFalse(redacted.contains("847"))
+        assertFalse(redacted.contains("291"))
+        assertFalse(redacted.contains("hunter2"))
+        assertFalse(redacted.contains("123"))
+        assertFalse(redacted.contains("name@okaxis"))
+        assertFalse(redacted.contains("ABCDE1234F"))
+        assertFalse(redacted.contains("bad.example"))
+        assertFalse(redacted.contains("999111"))
+        assertFalse(redacted.contains("secret@"))
+        assertTrue(redacted.contains("<DIGITS:"))
+        assertTrue(redacted.contains("<URL:"))
+        assertTrue(redacted.contains("<SECRET:"))
     }
 }

@@ -32,7 +32,7 @@ data class ServerResponse(
     val isOtp: Boolean? = null,
     val otpIntent: String? = null,
     val isPhishing: Boolean? = null,
-    val phishScore: Float = 0f,
+    val phishScore: Float? = null,
     val reasons: List<String> = emptyList(),
     val linkVerdicts: List<LinkVerdict> = emptyList()
 )

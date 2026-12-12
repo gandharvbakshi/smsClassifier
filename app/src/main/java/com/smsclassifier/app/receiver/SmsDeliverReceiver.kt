@@ -12,7 +12,9 @@ import com.smsclassifier.app.AppContainer
 import com.smsclassifier.app.data.AppDatabase
 import com.smsclassifier.app.data.MessageEntity
 import com.smsclassifier.app.util.AppLog
+import com.smsclassifier.app.util.ArrivalRisk
 import com.smsclassifier.app.util.NotificationHelper
+import com.smsclassifier.app.work.ClassificationWorkerPolicy
 import com.smsclassifier.app.util.ThreadUtils
 import com.smsclassifier.app.work.ClassificationWorker
 import kotlinx.coroutines.CoroutineScope
@@ -49,11 +51,7 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         val protocol = runCatching { first.protocolIdentifier }.getOrNull()
         val subscriptionId = extractSubscriptionId(intent, first)
 
-        AppLog.d(
-            TAG,
-            "Received SMS from $sender, length=${body.length}, " +
-                "subId=$subscriptionId, protocol=$protocol, sc=$serviceCenter"
-        )
+        AppLog.d(TAG, "Received SMS length=${body.length}")
 
         val providerId = writeToSystemSmsProvider(
             context = context.applicationContext,
@@ -70,6 +68,7 @@ class SmsDeliverReceiver : BroadcastReceiver() {
         CoroutineScope(Dispatchers.IO).launch {
             try {
                 val threadId = ThreadUtils.calculateThreadId(sender)
+                val arrivalReason = runCatching { ArrivalRisk.reason(body) }.getOrNull()
 
                 val messageEntity = MessageEntity(
                     sender = sender,
@@ -87,26 +86,26 @@ class SmsDeliverReceiver : BroadcastReceiver() {
                     featuresJson = null,
                     isOtp = null,
                     otpIntent = null,
-                    isPhishing = null,
-                    phishScore = null,
-                    reasonsJson = null,
+                    isPhishing = if (arrivalReason != null) true else null,
+                    phishScore = if (arrivalReason != null) ArrivalRisk.SCORE else null,
+                    reasonsJson = arrivalReason?.let {
+                        ClassificationWorkerPolicy.reasonsJson(listOf(it))
+                    },
                     reviewed = false,
                     version = 1
                 )
 
                 val database = AppDatabase.getDatabase(context.applicationContext)
-                val newId = database.messageDao().insert(messageEntity)
+                val newId = database.messageDao().persistProviderMessage(messageEntity, importing = false)
                 AppLog.d(TAG, "Inserted message $newId and enqueuing worker")
 
-                NotificationHelper.showNewMessageNotification(
-                    context.applicationContext,
-                    newId,
-                    sender,
-                    body,
-                    threadId
-                )
+                runCatching {
+                    NotificationHelper.showNewMessageNotification(
+                        context.applicationContext, newId, sender, body, threadId
+                    )
+                }.onFailure { AppLog.w(TAG, "Could not post the SMS alert") }
 
-                ClassificationWorker.enqueue(context.applicationContext)
+                ClassificationWorker.enqueueArrival(context.applicationContext, newId)
             } catch (t: Throwable) {
                 AppLog.e(TAG, "Failed to handle incoming SMS", t)
             } finally {
@@ -182,7 +181,7 @@ class SmsDeliverReceiver : BroadcastReceiver() {
 
             val uri = context.contentResolver.insert(Telephony.Sms.CONTENT_URI, values)
             if (uri != null) {
-                AppLog.d(TAG, "Wrote SMS to system provider at $uri (subId=$subscriptionId)")
+                AppLog.d(TAG, "Wrote SMS to system provider")
             } else {
                 AppLog.w(
                     TAG,

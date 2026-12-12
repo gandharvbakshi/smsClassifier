@@ -57,6 +57,13 @@ fun ThreadScreen(
     val threadAddress by viewModel.threadAddress.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
     val selection = rememberBulkDeleteSelection(threadId)
+    var pendingDelete by remember(threadId) { mutableStateOf<com.smsclassifier.app.data.MessageEntity?>(null) }
+    pendingDelete?.let { target ->
+        com.smsclassifier.app.ui.components.SingleSmsDeleteDialog(
+            message = target, deletion = viewModel.bulkDelete,
+            onDismiss = { pendingDelete = null }, onDeleted = { pendingDelete = null }
+        )
+    }
 
     val recipient = replyRecipient ?: ReplyPolicy.recipient(threadAddress)
     val messageText = recipient?.let(drafts::get).orEmpty()
@@ -67,6 +74,27 @@ fun ThreadScreen(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val replySnackbar = remember { SnackbarHostState() }
+    val incoming = messages.lastOrNull { it.type == 1 }
+    val reviewBeforeSending = remember(incoming) { incoming?.let(ReplyPolicy::requiresConfirmation) == true }
+    var pendingRiskSend by remember(recipient, incoming?.id, messageText) { mutableStateOf(false) }
+    fun sendDraft() {
+        val target = recipient ?: return
+        if (viewModel.sendMessage(context, threadId, target, messageText)) drafts.update(target, "")
+        else scope.launch { replySnackbar.showSnackbar("Could not send the message. Try again.") }
+    }
+    if (pendingRiskSend && reviewBeforeSending) {
+        AlertDialog(
+            onDismissRequest = { pendingRiskSend = false },
+            title = { Text("Send to a flagged sender?") },
+            text = { Text("Their last text looks suspicious. Never send a login code, PIN or payment information.") },
+            confirmButton = {
+                TextButton(onClick = { pendingRiskSend = false; sendDraft() }) { Text("Send anyway") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRiskSend = false }) { Text("Keep draft") }
+            }
+        )
+    }
     var composerAttached by remember(recipient) { mutableStateOf(false) }
 
     LaunchedEffect(showReplyComposer, selection.busy) {
@@ -175,7 +203,7 @@ fun ThreadScreen(
                                     message = message,
                                     modifier = Modifier.fillMaxWidth(),
                                     onCopy = { /* handled in bubble */ },
-                                    onDelete = { viewModel.deleteMessage(message.id) },
+                                    onDelete = { pendingDelete = message },
                                     onForward = null,
                                     onReport = { onMessageClick(message.id) }
                                 )
@@ -192,11 +220,7 @@ fun ThreadScreen(
                     focusRequester = focusRequester,
                     onAttachmentChanged = { composerAttached = it },
                     onSend = {
-                        if (viewModel.sendMessage(context, threadId, recipient, messageText)) {
-                            drafts.update(recipient, "")
-                        } else {
-                            scope.launch { replySnackbar.showSnackbar("Could not send the message. Try again.") }
-                        }
+                        if (reviewBeforeSending) pendingRiskSend = true else sendDraft()
                     }
                 )
             } else if (!selection.active && threadAddress.isNotBlank()) {

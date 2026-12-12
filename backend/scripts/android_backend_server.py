@@ -455,7 +455,31 @@ def _android_publisher_service():
     return _ANDROID_PUBLISHER_SERVICE
 
 
+class FeedbackRejected(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.detail = detail
+
+
+class FeedbackPersistError(Exception):
+    pass
+
+
+class FeedbackVerdictMetadata(BaseModel):
+    model_config = {"extra": "ignore"}
+    predictedIsOtp: Optional[bool] = None
+    predictedOtpIntent: Optional[str] = None
+    predictedIsPhishing: Optional[bool] = None
+    predictedPhishScore: Optional[float] = None
+    correctedOtpIntent: Optional[str] = None
+    linkVerdictStatuses: List[str] = Field(default_factory=list)
+    linkThreatTypes: List[str] = Field(default_factory=list)
+    decisionSource: Optional[str] = None
+
+
 class FeedbackRequest(BaseModel):
+    model_config = {"extra": "ignore"}
     installId: str = Field(..., min_length=8, max_length=128)
     appVersionCode: int
     appVersionName: str
@@ -472,6 +496,9 @@ class FeedbackRequest(BaseModel):
     feedbackKind: Optional[str] = None
     correctedOtpIntent: Optional[str] = None
     satisfactionScore: Optional[int] = None
+    clientEventId: Optional[str] = None
+    clientDecisionPolicyVersion: Optional[str] = None
+    verdictMetadata: Optional[FeedbackVerdictMetadata] = None
 
 
 class FeedbackResponse(BaseModel):
@@ -480,55 +507,485 @@ class FeedbackResponse(BaseModel):
     error: Optional[str] = None
 
 
-SERVER_FEEDBACK_REDACTION_SCHEME = "server_semantic_v3"
+SERVER_FEEDBACK_REDACTION_SCHEME = "server_semantic_v4"
+_FEEDBACK_EVENT_ID_RE = re.compile(r"^fb_[a-f0-9]{32}$")
+_FEEDBACK_POLICY_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_FEEDBACK_SCHEME_RE = re.compile(r"^[A-Za-z0-9._+\-]{1,64}$")
+_FEEDBACK_TOKEN_RE = re.compile(r"^[A-Z0-9_]{1,40}$")
+_FEEDBACK_PLACEHOLDER_RE = re.compile(r"<(?:URL|EMAIL|DIGITS|SENDER|SECRET|ID|IP):[^>\n]*>")
+_FEEDBACK_KINDS = {
+    "actually_otp",
+    "not_otp",
+    "phishing",
+    "not_phishing",
+    "other",
+}
+_REVIEW_ONLY_FEEDBACK_KINDS = {
+    "wrong_date",
+    "wrong_amount",
+    "wrong_merchant",
+    "not_upcoming",
+    "not_recurring",
+    "missed_reminder",
+}
+_OTP_INTENTS = {
+    "NOT_OTP",
+    "APP_ACCOUNT_CHANGE_OTP",
+    "APP_LOGIN_OTP",
+    "BANK_OR_CARD_TXN_OTP",
+    "DELIVERY_OR_SERVICE_OTP",
+    "FINANCIAL_LOGIN_OTP",
+    "GENERIC_APP_ACTION_OTP",
+    "KYC_OR_ESIGN_OTP",
+    "UPI_TXN_OR_PIN_OTP",
+}
+_DECISION_SOURCES = {"on_device_fallback", "stored_verdict"}
+_LEGACY_CORRECTION_KINDS = {
+    "actually otp": "actually_otp",
+    "actual otp": "actually_otp",
+    "otp": "actually_otp",
+    "is otp": "actually_otp",
+    "not otp": "not_otp",
+    "wrong otp": "not_otp",
+    "no otp": "not_otp",
+    "phishing": "phishing",
+    "is phishing": "phishing",
+    "not phishing": "not_phishing",
+    "safe": "not_phishing",
+    "benign": "not_phishing",
+    "not scam": "not_phishing",
+    "wrong date": "wrong_date",
+    "wrong amount": "wrong_amount",
+    "not recurring": "not_recurring",
+    "missed reminder": "missed_reminder",
+    "other": "other",
+}
+
+
+def _feedback_alpha_token(install_id: str, raw: str, length: int = 8) -> str:
+    digest = hashlib.sha256(f"{install_id}:{raw}".encode("utf-8")).hexdigest()
+    translated = digest.translate(str.maketrans("0123456789", "abcdefghij"))
+    return translated[:length]
+
+
+def _sub_outside_feedback_placeholders(text: str, pattern: re.Pattern[str], repl: Any) -> str:
+    parts: List[str] = []
+    cursor = 0
+    for match in _FEEDBACK_PLACEHOLDER_RE.finditer(text):
+        parts.append(pattern.sub(repl, text[cursor:match.start()]))
+        parts.append(match.group(0))
+        cursor = match.end()
+    parts.append(pattern.sub(repl, text[cursor:]))
+    return "".join(parts)
+
+
+def _feedback_digits_token(install_id: str, raw: str) -> str:
+    length = min(sum(char.isdigit() for char in raw) or len(raw), 32)
+    return f"<DIGITS:{length}:{_feedback_alpha_token(install_id, raw)}>"
 
 
 def _redact_feedback_body(body: str, install_id: str) -> str:
-    """Replace links and long digit runs with non-replayable semantic tokens."""
+    """Replace links, OTPs, and other secrets with non-replayable tokens."""
 
     def redact_url(raw: str) -> str:
-        digest = hashlib.sha256(
-            f"{install_id}:url:{raw}".encode("utf-8")
-        ).hexdigest()[:8]
-        alpha_digest = digest.translate(str.maketrans("0123456789", "abcdefghij"))
-        return f"<URL:u{alpha_digest}>"
+        trimmed = raw.rstrip(".,;:!?)]}'\"")
+        suffix = raw[len(trimmed):]
+        return f"<URL:u{_feedback_alpha_token(install_id, trimmed or raw)}>{suffix}"
 
-    def repl(match: re.Match[str]) -> str:
-        raw = match.group(0)
-        length = min(len(raw), 32)
-        digest = hashlib.sha256(f"{install_id}:{raw}".encode("utf-8")).hexdigest()
-        return f"<DIGITS:{length}:{digest[:8]}>"
+    text = body or ""
+    text = re.sub(r"(?i)\b[a-z][a-z0-9+.-]{1,16}://\S+", lambda match: redact_url(match.group(0)), text)
+    text = redact_url_references(text, redact_url)
 
-    without_urls = redact_url_references(body or "", redact_url)
-    return re.sub(r"\d{4,}", repl, without_urls)
+    def secret_repl(match: re.Match[str]) -> str:
+        return (
+            f"{match.group(1)}{match.group(2)}"
+            f"<SECRET:{_feedback_alpha_token(install_id, match.group(3))}>"
+        )
+
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(
+            r"(?i)\b(password|passwd|pwd|passcode|pin|cvv|cvc|secret|api[\s_-]?key|token)\b"
+            r"(\s*[:=\-]?\s*)([A-Za-z0-9@#$%^&*._+/=-]{3,64})"
+        ),
+        secret_repl,
+    )
+
+    def labeled_otp_repl(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        prefix = match.group(0)[: match.start(1) - match.start(0)]
+        return prefix + _feedback_digits_token(install_id, raw)
+
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(
+            r"(?i)\b(?:otp|o\.t\.p|one[\s-]?time(?:[\s-](?:password|pin|code))?)\b"
+            r"(?:\s+[a-z]{1,12}){0,4}\s*[:=\-]?\s*(\d{3,8}(?:[\s.\-]\d{2,8})?)"
+        ),
+        labeled_otp_repl,
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b"),
+        lambda match: f"<EMAIL:{_feedback_alpha_token(install_id, match.group(0))}>",
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"(?i)\b[a-z0-9._-]{2,}@[a-z]{2,}\b"),
+        lambda match: f"<ID:{_feedback_alpha_token(install_id, match.group(0))}>",
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"\b[A-Z]{5}\d{4}[A-Z]\b"),
+        lambda match: f"<ID:{_feedback_alpha_token(install_id, match.group(0))}>",
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]+=*"),
+        lambda match: f"<SECRET:{_feedback_alpha_token(install_id, match.group(0))}>",
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{5,}"),
+        lambda match: f"<SECRET:{_feedback_alpha_token(install_id, match.group(0))}>",
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"(?<!\d)\d{3}[\s.\-]\d{3}(?!\d)"),
+        lambda match: _feedback_digits_token(install_id, match.group(0)),
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"\b[a-fA-F0-9]{32,}\b"),
+        lambda match: f"<SECRET:{_feedback_alpha_token(install_id, match.group(0))}>",
+    )
+    text = _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"),
+        lambda match: f"<IP:{_feedback_alpha_token(install_id, match.group(0))}>",
+    )
+    return _sub_outside_feedback_placeholders(
+        text,
+        re.compile(r"\d{4,}"),
+        lambda match: _feedback_digits_token(install_id, match.group(0)),
+    )
 
 
-def _persist_feedback(record: Dict[str, Any]) -> None:
-    line = json.dumps(record, ensure_ascii=False)
-    gcs_ok = False
+def _redact_feedback_sender(sender: str, install_id: str) -> str:
+    trimmed = re.sub(r"[\x00-\x1f]", "", sender or "").strip()
+    if not trimmed:
+        return "UNKNOWN"
+    if "@" in trimmed or not re.search(r"[A-Za-z]", trimmed):
+        return f"<SENDER:{_feedback_alpha_token(install_id, trimmed)}>"
+    redacted = _redact_feedback_body(trimmed, install_id)[:200]
+    if _feedback_contains_sensitive_leak(redacted):
+        return f"<SENDER:{_feedback_alpha_token(install_id, trimmed)}>"
+    return redacted
+
+
+def _feedback_contains_sensitive_leak(text: str) -> bool:
+    visible = _FEEDBACK_PLACEHOLDER_RE.sub(" ", text)
+    if "://" in visible or has_url_reference(visible):
+        return True
+    if re.search(r"(?i)\b(?:https?|hxxps?)://|\bwww\.", visible):
+        return True
+    if re.search(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", visible):
+        return True
+    if re.search(r"(?i)\b[a-z0-9._-]{2,}@[a-z]{2,}\b", visible):
+        return True
+    if re.search(r"(?<!\d)\d{3}[\s.\-]\d{3}(?!\d)", visible):
+        return True
+    if re.search(r"\d{4,}", visible):
+        return True
+    labeled = re.compile(
+        r"(?i)\b(?:password|passwd|pwd|passcode|pin|cvv|cvc|secret|api[\s_-]?key|token)\b"
+        r"\s*[:=]?\s*([A-Za-z0-9@#$%^&*._+/=-]{3,64})"
+    )
+    ordinary = {"cvv", "cvc", "pin", "otp", "pan", "upi", "mail", "visit", "password"}
+    for match in labeled.finditer(visible):
+        value = match.group(1)
+        if any(char.isdigit() for char in value) or any(char in "@#$%^&*+_/=-" for char in value):
+            return True
+        if value.lower() not in ordinary and len(value) >= 8:
+            return True
+    return False
+
+
+def _accepted_feedback_kind(value: Optional[str]) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    token = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    if token in _FEEDBACK_KINDS or token in _REVIEW_ONLY_FEEDBACK_KINDS:
+        return token
+    if re.fullmatch(r"satisfaction_[a-z0-9]{1,16}", token):
+        return token
+    return None
+
+
+def _legacy_feedback_kind(value: Optional[str]) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    phrase = re.sub(r"[^a-z0-9]+", " ", value.strip().lower()).strip()
+    return _LEGACY_CORRECTION_KINDS.get(phrase)
+
+
+def _clean_feedback_intent(value: Optional[str]) -> Optional[str]:
+    if isinstance(value, str) and value in _OTP_INTENTS:
+        return value
+    return None
+
+
+def _clean_feedback_score(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if number != number or number in (float("inf"), float("-inf")):
+        return None
+    if number < 0.0 or number > 1.0:
+        return None
+    return number
+
+
+def _clean_token_list(values: Any) -> List[str]:
+    if not isinstance(values, list):
+        return []
+    cleaned: List[str] = []
+    for item in values:
+        if isinstance(item, str) and _FEEDBACK_TOKEN_RE.fullmatch(item) and item not in cleaned:
+            cleaned.append(item)
+        if len(cleaned) >= 8:
+            break
+    return cleaned
+
+
+def _strip_feedback_note(body: str, kind: Optional[str]) -> str:
+    if (kind or "").startswith("satisfaction_") or body.startswith("Satisfaction score"):
+        return re.sub(r"(?is)\s*\.?\s*Note:.*$", "", body).strip()
+    return body
+
+
+def _stable_feedback_event_id(
+    request: FeedbackRequest,
+    install_id: str,
+    kind: Optional[str],
+    redacted_body: str,
+) -> str:
+    supplied = (request.clientEventId or "").strip().lower()
+    if _FEEDBACK_EVENT_ID_RE.fullmatch(supplied):
+        return supplied
+    material = "\n".join(
+        (
+            install_id,
+            str(int(request.clientCreatedAt)),
+            kind or "",
+            str(int(request.appVersionCode)),
+            hashlib.sha256(redacted_body.encode("utf-8")).hexdigest(),
+        )
+    )
+    return "fb_" + hashlib.sha256(material.encode("utf-8")).hexdigest()[:32]
+
+
+def _feedback_group(kind: Optional[str]) -> str:
+    if kind in _REVIEW_ONLY_FEEDBACK_KINDS:
+        return "review"
+    if kind in _FEEDBACK_KINDS:
+        return "classification"
+    if kind and kind.startswith("satisfaction_"):
+        return "satisfaction"
+    return "review"
+
+
+def _compact_verdict(metadata: FeedbackVerdictMetadata, request: FeedbackRequest) -> Optional[Dict[str, Any]]:
+    decision_source = metadata.decisionSource if metadata.decisionSource in _DECISION_SOURCES else None
+    verdict: Dict[str, Any] = {
+        "predictedIsOtp": request.predictedIsOtp if request.predictedIsOtp is not None else metadata.predictedIsOtp,
+        "predictedOtpIntent": _clean_feedback_intent(request.predictedOtpIntent)
+        or _clean_feedback_intent(metadata.predictedOtpIntent),
+        "predictedIsPhishing": request.predictedIsPhishing
+        if request.predictedIsPhishing is not None
+        else metadata.predictedIsPhishing,
+        "predictedPhishScore": _clean_feedback_score(request.predictedPhishScore)
+        if request.predictedPhishScore is not None
+        else _clean_feedback_score(metadata.predictedPhishScore),
+        "correctedOtpIntent": _clean_feedback_intent(request.correctedOtpIntent)
+        or _clean_feedback_intent(metadata.correctedOtpIntent),
+        "linkVerdictStatuses": _clean_token_list(metadata.linkVerdictStatuses),
+        "linkThreatTypes": _clean_token_list(metadata.linkThreatTypes),
+        "decisionSource": decision_source,
+    }
+    compact = {
+        key: value
+        for key, value in verdict.items()
+        if value is not None and value != [] and value != ""
+    }
+    return compact or None
+
+
+def _build_feedback_record(request: FeedbackRequest, http_request: Request) -> Dict[str, Any]:
+    if request.appVersionCode < 0 or request.clientCreatedAt < 0:
+        raise FeedbackRejected(400, "invalid feedback metadata")
+    raw_body = request.body or ""
+    if len(raw_body) > FEEDBACK_BODY_MAX_LEN * 2:
+        raise FeedbackRejected(413, "body too long")
+    install_id = re.sub(r"[\s\x00-\x1f]", "", request.installId or "")
+    if not 8 <= len(install_id) <= 128 or re.search(r"(?i)(://|@)", install_id):
+        raise FeedbackRejected(400, "invalid install id")
+    kind = _accepted_feedback_kind(request.feedbackKind) or _legacy_feedback_kind(request.userCorrection)
+    body = _strip_feedback_note(raw_body, kind)
+    body = _redact_feedback_body(body, install_id).strip()[:FEEDBACK_BODY_MAX_LEN]
+    if not body:
+        raise FeedbackRejected(400, "body must not be empty")
+    if _feedback_contains_sensitive_leak(body):
+        raise FeedbackRejected(400, "body failed privacy validation")
+    sender = _redact_feedback_sender(request.sender or "", install_id)
+    if _feedback_contains_sensitive_leak(sender):
+        raise FeedbackRejected(400, "sender failed privacy validation")
+    version_name = re.sub(r"[^A-Za-z0-9._+\-() ]", "", request.appVersionName or "").strip()[:32] or "unknown"
+    scheme = request.bodyRedactionScheme if _FEEDBACK_SCHEME_RE.fullmatch(request.bodyRedactionScheme or "") else "untrusted"
+    policy_version = (request.clientDecisionPolicyVersion or "").strip()
+    if not _FEEDBACK_POLICY_RE.fullmatch(policy_version):
+        policy_version = ""
+    raw_score = request.satisfactionScore
+    score = raw_score if type(raw_score) is int and 1 <= raw_score <= 5 else None
+    metadata = request.verdictMetadata or FeedbackVerdictMetadata()
+    verdict = _compact_verdict(metadata, request)
+    group = _feedback_group(kind)
+    learning_eligible = group == "classification"
+    review_only = group == "review"
+    phishing_replay = bool(
+        learning_eligible and not re.search(r"<URL:[^>]+>", body, re.IGNORECASE)
+    )
+    event_id = _stable_feedback_event_id(request, install_id, kind, body)
+    received_at = int(time.time() * 1000)
+    body_hash = hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
+    user_agent = re.sub(r"[\x00-\x1f]", "", http_request.headers.get("user-agent", ""))[:200]
+    return {
+        "id": event_id,
+        "received_at": received_at,
+        "client_user_agent": user_agent,
+        "body_hash": body_hash,
+        "installId": install_id,
+        "appVersionCode": int(request.appVersionCode),
+        "appVersionName": version_name,
+        "sender": sender,
+        "body": body,
+        "bodyRedactionScheme": scheme,
+        "clientBodyRedactionScheme": scheme,
+        "serverBodyRedactionScheme": SERVER_FEEDBACK_REDACTION_SCHEME,
+        "effectiveBodyRedactionScheme": f"{scheme}+{SERVER_FEEDBACK_REDACTION_SCHEME}",
+        "predictedIsOtp": None if verdict is None else verdict.get("predictedIsOtp"),
+        "predictedOtpIntent": None if verdict is None else verdict.get("predictedOtpIntent"),
+        "correctedOtpIntent": None if verdict is None else verdict.get("correctedOtpIntent"),
+        "predictedIsPhishing": None if verdict is None else verdict.get("predictedIsPhishing"),
+        "predictedPhishScore": None if verdict is None else verdict.get("predictedPhishScore"),
+        "userCorrection": None,
+        "userNote": None,
+        "clientCreatedAt": int(request.clientCreatedAt),
+        "feedbackKind": kind,
+        "satisfactionScore": score,
+        "clientEventId": event_id,
+        "clientDecisionPolicyVersion": policy_version or None,
+        "verdictMetadata": verdict,
+        "feedbackGroup": group,
+        "reviewOnly": review_only,
+        "learningEligible": learning_eligible,
+        "otpReplayEligible": False,
+        "phishingReplayEligible": phishing_replay,
+        "retentionClass": "raw_feedback" if learning_eligible else "review_only",
+    }
+
+
+def _feedback_blob_name(event_id: str) -> str:
+    safe = re.sub(r"[^a-z0-9_\-]", "", event_id.lower())
+    return f"{FEEDBACK_GCS_PREFIX.rstrip('/')}/events/{safe}.json"
+
+
+def _read_local_feedback_unlocked(event_id: str) -> Optional[Dict[str, Any]]:
+    path = FEEDBACK_LOG_FILE
+    if path is None or not path.is_file():
+        return None
+    found: Optional[Dict[str, Any]] = None
+    with open(path, "r", encoding="utf-8") as handle:
+        for raw in handle:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict) and (row.get("id") == event_id or row.get("clientEventId") == event_id):
+                found = row
+    return found
+
+
+def _append_local_feedback_unlocked(record: Dict[str, Any]) -> bool:
+    path = FEEDBACK_LOG_FILE
+    if path is None or path.is_dir():
+        return False
+    parent = path.parent
+    if parent.exists() and not parent.is_dir():
+        return False
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+        line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+        with open(path, "a", encoding="utf-8", newline="\n") as handle:
+            handle.write(line + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        return True
+    except OSError as exc:
+        logger.warning("Local feedback append failed: %s", exc)
+        return False
+
+
+def _gcs_feedback_exists_or_write(record: Dict[str, Any]) -> bool:
+    if not FEEDBACK_GCS_BUCKET:
+        return False
     client = _gcs_client()
-    if client is not None and FEEDBACK_GCS_BUCKET:
+    if client is None:
+        return False
+    blob = client.bucket(FEEDBACK_GCS_BUCKET).blob(_feedback_blob_name(str(record["id"])))
+    line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+    try:
+        # Atomic create across Cloud Run replicas. A retry can only acknowledge its own record.
+        blob.upload_from_string(line, content_type="application/json", if_generation_match=0)
+    except Exception as exc:
+        if getattr(exc, "code", None) != 412:
+            raise
+        prior = json.loads(blob.download_as_text(encoding="utf-8"))
+        if prior.get("installId") != record.get("installId") or prior.get("id") != record.get("id"):
+            raise FeedbackRejected(409, "feedback id conflict") from exc
+    return True
+
+
+def _write_feedback_unlocked(record: Dict[str, Any]) -> bool:
+    if FEEDBACK_GCS_BUCKET:
         try:
-            bucket = client.bucket(FEEDBACK_GCS_BUCKET)
-            blob_name = (
-                f"{FEEDBACK_GCS_PREFIX.rstrip('/')}/"
-                f"{record['received_at']}_{record['id']}.json"
-            )
-            bucket.blob(blob_name).upload_from_string(
-                line, content_type="application/json"
-            )
-            gcs_ok = True
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("GCS upload of feedback row failed: %s", exc)
-    # Always also write local file when no GCS, or when GCS upload failed,
-    # so we don't silently drop the row.
-    if FEEDBACK_LOG_FILE is not None and (not FEEDBACK_GCS_BUCKET or not gcs_ok):
-        try:
-            with FEEDBACK_LOCK:
-                with open(FEEDBACK_LOG_FILE, "a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Local feedback append failed: %s", exc)
+            return _gcs_feedback_exists_or_write(record)
+        except FeedbackRejected:
+            raise
+        except Exception as exc:
+            raise FeedbackPersistError("feedback storage unavailable") from exc
+    # Cloud Run local storage is transient and cannot acknowledge a durable write.
+    if os.getenv("K_SERVICE"):
+        return False
+    return _append_local_feedback_unlocked(record)
+
+
+def _persist_feedback(record: Dict[str, Any]) -> str:
+    """Return a durable event id or fail closed."""
+    event_id = str(record["id"])
+    with FEEDBACK_LOCK:
+        if not FEEDBACK_GCS_BUCKET and not os.getenv("K_SERVICE"):
+            existing = _read_local_feedback_unlocked(event_id)
+            if existing is not None and existing.get("id"):
+                if existing.get("installId") != record.get("installId"):
+                    raise FeedbackRejected(409, "feedback id conflict")
+                return str(existing["id"])
+        if not _write_feedback_unlocked(record):
+            raise FeedbackPersistError("feedback storage unavailable")
+        return event_id
 
 
 @api_router.post("/feedback", response_model=FeedbackResponse)
@@ -537,52 +994,33 @@ def post_feedback(request: FeedbackRequest, http_request: Request) -> FeedbackRe
         ua = http_request.headers.get("user-agent", "")
         if "okhttp" not in ua.lower():
             raise HTTPException(status_code=403, detail="Forbidden")
-    body = _redact_feedback_body(request.body or "", request.installId)
-    if not body.strip():
-        raise HTTPException(status_code=400, detail="body must not be empty")
-    if len(body) > FEEDBACK_BODY_MAX_LEN:
-        raise HTTPException(status_code=413, detail="body too long")
-    received_at = int(time.time() * 1000)
-    record_id = str(uuid.uuid4())
-    body_hash = hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
-    request_payload = request.model_dump()
-    request_payload["body"] = body
-    request_payload["clientBodyRedactionScheme"] = request.bodyRedactionScheme
-    request_payload["serverBodyRedactionScheme"] = SERVER_FEEDBACK_REDACTION_SCHEME
-    request_payload["effectiveBodyRedactionScheme"] = (
-        f"{request.bodyRedactionScheme}+{SERVER_FEEDBACK_REDACTION_SCHEME}"
-    )
-    request_payload["otpReplayEligible"] = False
-    request_payload["phishingReplayEligible"] = not bool(
-        re.search(r"<URL:[^>]+>", body, re.IGNORECASE)
-    )
-    record = {
-        "id": record_id,
-        "received_at": received_at,
-        "client_user_agent": http_request.headers.get("user-agent", "")[:200],
-        "body_hash": body_hash,
-        **request_payload,
-    }
-    _persist_feedback(record)
+    try:
+        record = _build_feedback_record(request, http_request)
+        stored_id = _persist_feedback(record)
+    except FeedbackRejected as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    except FeedbackPersistError:
+        raise HTTPException(status_code=503, detail="feedback storage unavailable") from None
     _emit_structured_log(
         "feedback_stored",
         {
-            "id": record_id,
+            "id": stored_id,
             "subject_key": build_subject_key(
                 DIAGNOSTICS_HMAC_SECRET,
-                install_id=request.installId,
+                install_id=record.get("installId"),
                 client_ip=_client_ip(http_request),
             ),
-            "app_version_code": request.appVersionCode,
-            "predicted_is_otp": request.predictedIsOtp,
-            "predicted_otp_intent": request.predictedOtpIntent,
-            "predicted_is_phishing": request.predictedIsPhishing,
-            "predicted_phish_score": request.predictedPhishScore,
-            "body_len": len(body),
-            "body_hash": body_hash,
+            "app_version_code": record.get("appVersionCode"),
+            "feedback_kind": record.get("feedbackKind"),
+            "feedback_group": record.get("feedbackGroup"),
+            "review_only": record.get("reviewOnly"),
+            "learning_eligible": record.get("learningEligible"),
+            "client_decision_policy_version": record.get("clientDecisionPolicyVersion"),
+            "body_len": len(str(record.get("body") or "")),
+            "body_hash": record.get("body_hash"),
         },
     )
-    return FeedbackResponse(ok=True, id=record_id)
+    return FeedbackResponse(ok=True, id=stored_id)
 
 
 # ---------------------------------------------------------------------------
@@ -1245,7 +1683,7 @@ def verify_purchase(request: PurchaseVerifyRequest) -> Dict[str, Any]:
     return response
 
 
-@api_router.delete("/users/me", status_code=204)
+@api_router.delete("/users/me", status_code=204, response_model=None)
 def delete_user_me(
     installId: str,
     uid: Optional[str] = None,

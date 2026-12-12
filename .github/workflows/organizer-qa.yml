@@ -1,0 +1,48 @@
+name: Organizer device tests
+on:
+  push:
+    branches: ['qa/organizer-1.3.0']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: organizer-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare an isolated build with no production credentials
+        run: |
+          sed -i '/^org.gradle.java.home=/d' gradle.properties
+          cp scripts/qa/offline-fixture.json app/src/debug/google-services.json
+          sdkmanager 'platforms;android-36.1' 'platform-tools'
+          bash gradlew -I scripts/qa/isolated.gradle :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --max-workers=3
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: bash scripts/qa/device-check.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: organizer-device-check
+          path: |
+            synthetic-screens/
+            app/build/reports/tests/testDebugUnitTest/
+          retention-days: 7

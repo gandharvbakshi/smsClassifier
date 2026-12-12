@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
     <!-- Exclude database from backup -->
-    <exclude domain="database" path="sms_classifier.db" />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="inbox_display.xml" />
     <exclude domain="sharedpref" path="telemetry_launch.xml" />
     <exclude domain="sharedpref" path="retention_milestones.xml" />
     <exclude domain="sharedpref" path="sms_send_callbacks.xml" />
