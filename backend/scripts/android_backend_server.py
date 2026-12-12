@@ -22,22 +22,22 @@ import threading
 import time
 import uuid
 from collections import defaultdict, deque
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
-import numpy as np
 import pickle
-import requests
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
-from scipy.sparse import csr_matrix, hstack
 from backend.classification.classification_diagnostics import (
     build_classification_diagnostics,
     build_subject_key,
 )
+from backend.classification.purchase_transport import AndroidPublisherTransport
+from backend.classification.provider_transport import GroqTransport, GroqTransportConfig
 from backend.classification.phishing_policy import (
     _apply_phishing_policy,
     _has_strong_phishing_danger_signal,
@@ -77,6 +77,32 @@ def _int_env(name: str, default: int) -> int:
         return default
 
 
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        logger.warning("Invalid positive integer env %s=%r; using default %s", name, raw, default)
+        return default
+    if value <= 0:
+        logger.warning("Invalid positive integer env %s=%r; using default %s", name, raw, default)
+        return default
+    return value
+
+
+def _float_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        return float(raw.strip())
+    except ValueError:
+        logger.warning("Invalid float env %s=%r; using default %s", name, raw, default)
+        return default
+
+
 def _optional_int_env(name: str) -> Optional[int]:
     raw = os.getenv(name)
     if not raw:
@@ -99,6 +125,18 @@ def _csv_env_set(name: str) -> Set[str]:
     raw = os.getenv(name, "")
     return {item.strip() for item in raw.split(",") if item.strip()}
 
+
+def _reasoning_effort_env(name: str) -> Optional[str]:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    value = raw.strip().lower()
+    if value in {"none", "default", "low", "medium", "high"}:
+        return value
+    raise EnvironmentError(
+        f"Invalid {name}={raw!r}; expected unset, none, default, low, medium, or high."
+    )
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 MODEL_DIR = ROOT_DIR / "trained_models"
 
@@ -114,7 +152,12 @@ GROQ_PHISHING_MODE = os.getenv("GROQ_PHISHING_MODE", "off").strip().lower()
 PHISH_GRAY_LOW = float(os.getenv("PHISH_GRAY_LOW", "0.35"))
 PHISH_GRAY_HIGH = float(os.getenv("PHISH_GRAY_HIGH", "0.72"))
 GROQ_MODEL = os.getenv("GROQ_INTENT_MODEL", "llama-3.1-8b-instant")
-GROQ_TIMEOUT = float(os.getenv("GROQ_TIMEOUT", "45"))
+GROQ_CONNECT_TIMEOUT = _float_env("GROQ_CONNECT_TIMEOUT", 1.5)
+GROQ_READ_TIMEOUT = _float_env("GROQ_READ_TIMEOUT", 6.0)
+GROQ_PROVIDER_COOLDOWN_SECONDS = _float_env("GROQ_PROVIDER_COOLDOWN_SECONDS", 8.0)
+GROQ_MAX_INFLIGHT_REQUESTS = _int_env("GROQ_MAX_INFLIGHT_REQUESTS", 128)
+GROQ_MAX_TOKENS = _positive_int_env("GROQ_MAX_TOKENS", 256)
+GROQ_REASONING_EFFORT = _reasoning_effort_env("GROQ_REASONING_EFFORT")
 
 # Intent metadata reused from synthetic evaluation script
 INTENT_LABELS = [
@@ -279,15 +322,46 @@ def _load_pickle(path: Path, label: str):
         return pickle.load(handle)
 
 
-VECTORIZER = _load_pickle(VECTORIZER_PATH, "TF-IDF vectorizer")
-LGB_ISOTP = _load_pickle(LGB_ISOTP_PATH, "LightGBM is_otp model")
-LGB_PHISH = _load_pickle(LGB_PHISH_PATH, "LightGBM phishing model")
+# A cold Play verification or feedback upload should not initialise sklearn,
+# scipy or LightGBM. Publish the complete tuple once, including on concurrent
+# classification requests. A failed load can be retried by the next request.
+_MODEL_LOCK = threading.Lock()
+_MODELS = None
+
+
+def _models():
+    global _MODELS
+    if _MODELS is None:
+        with _MODEL_LOCK:
+            if _MODELS is None:
+                started = time.monotonic()
+                _MODELS = (
+                    _load_pickle(VECTORIZER_PATH, "TF-IDF vectorizer"),
+                    _load_pickle(LGB_ISOTP_PATH, "LightGBM is_otp model"),
+                    _load_pickle(LGB_PHISH_PATH, "LightGBM phishing model"),
+                )
+                _emit_structured_log("models_loaded", {
+                    "elapsed_ms": round(1000 * (time.monotonic() - started)),
+                })
+    return _MODELS
+
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 if not GROQ_API_KEY:
     raise EnvironmentError("GROQ_API_KEY is required to start the backend server.")
 
-REQUEST_SESSION = requests.Session()
+GROQ_TRANSPORT = GroqTransport(
+    api_key=GROQ_API_KEY,
+    model=GROQ_MODEL,
+    config=GroqTransportConfig(
+        connect_timeout_seconds=GROQ_CONNECT_TIMEOUT,
+        read_timeout_seconds=GROQ_READ_TIMEOUT,
+        cooldown_seconds=GROQ_PROVIDER_COOLDOWN_SECONDS,
+        max_inflight_requests=GROQ_MAX_INFLIGHT_REQUESTS,
+    ),
+    clock=time.monotonic,
+    log_callback=_emit_structured_log,
+)
 
 app = FastAPI(title="SMS Ensemble Backend", version="0.1.0")
 api_router = APIRouter(prefix="/api")
@@ -385,7 +459,17 @@ RATE_LIMIT_LOCK = threading.Lock()
 CLASSIFY_RATE_BUCKETS: Dict[str, deque[float]] = defaultdict(deque)
 
 _GCS_CLIENT = None
-_ANDROID_PUBLISHER_SERVICE = None
+_ANDROID_PUBLISHER_TRANSPORT = None
+ENTITLEMENT_IO_TIMEOUT = float(os.getenv("ENTITLEMENT_IO_TIMEOUT", "3"))
+_PURCHASE_DEADLINE: ContextVar[Optional[float]] = ContextVar("purchase_deadline", default=None)
+
+
+def _entitlement_io_timeout() -> float:
+    deadline = _PURCHASE_DEADLINE.get()
+    remaining = deadline - time.monotonic() if deadline is not None else ENTITLEMENT_IO_TIMEOUT
+    if remaining <= 0:
+        raise TimeoutError("Purchase storage budget exhausted")
+    return min(ENTITLEMENT_IO_TIMEOUT, remaining)
 
 
 def _gcs_client():
@@ -400,7 +484,7 @@ def _gcs_client():
         _GCS_CLIENT = storage.Client()
         return _GCS_CLIENT
     except Exception as exc:  # noqa: BLE001
-        logger.warning("GCS client unavailable; feedback will only be written locally: %s", exc)
+        logger.warning("GCS client unavailable: %s", type(exc).__name__)
         return None
 
 
@@ -441,18 +525,20 @@ def _android_publisher_credentials():
     )
 
 
-def _android_publisher_service():
-    global _ANDROID_PUBLISHER_SERVICE
-    if _ANDROID_PUBLISHER_SERVICE is None:
+def _android_publisher_transport():
+    global _ANDROID_PUBLISHER_TRANSPORT
+    if _ANDROID_PUBLISHER_TRANSPORT is None:
         from googleapiclient.discovery import build  # type: ignore
 
-        _ANDROID_PUBLISHER_SERVICE = build(
-            "androidpublisher",
-            "v3",
-            credentials=_android_publisher_credentials(),
-            cache_discovery=False,
+        _ANDROID_PUBLISHER_TRANSPORT = AndroidPublisherTransport(
+            credentials_factory=_android_publisher_credentials,
+            build_fn=build,
         )
-    return _ANDROID_PUBLISHER_SERVICE
+    return _ANDROID_PUBLISHER_TRANSPORT
+
+
+def _android_publisher_service():
+    return _android_publisher_transport().service()
 
 
 class FeedbackRejected(Exception):
@@ -592,7 +678,11 @@ def _redact_feedback_body(body: str, install_id: str) -> str:
         suffix = raw[len(trimmed):]
         return f"<URL:u{_feedback_alpha_token(install_id, trimmed or raw)}>{suffix}"
 
-    text = body or ""
+    # Do not trust text inside client-supplied redaction markers.
+    text = _FEEDBACK_PLACEHOLDER_RE.sub(
+        lambda m: "<" + m[0].split(":", 1)[0][1:] + ":" + _feedback_alpha_token(install_id, m[0]) + ">",
+        body or "",
+    )
     text = re.sub(r"(?i)\b[a-z][a-z0-9+.-]{1,16}://\S+", lambda match: redact_url(match.group(0)), text)
     text = redact_url_references(text, redact_url)
 
@@ -675,12 +765,7 @@ def _redact_feedback_sender(sender: str, install_id: str) -> str:
     trimmed = re.sub(r"[\x00-\x1f]", "", sender or "").strip()
     if not trimmed:
         return "UNKNOWN"
-    if "@" in trimmed or not re.search(r"[A-Za-z]", trimmed):
-        return f"<SENDER:{_feedback_alpha_token(install_id, trimmed)}>"
-    redacted = _redact_feedback_body(trimmed, install_id)[:200]
-    if _feedback_contains_sensitive_leak(redacted):
-        return f"<SENDER:{_feedback_alpha_token(install_id, trimmed)}>"
-    return redacted
+    return f"<SENDER:{_feedback_alpha_token(install_id, trimmed)}>"
 
 
 def _feedback_contains_sensitive_leak(text: str) -> bool:
@@ -715,6 +800,8 @@ def _accepted_feedback_kind(value: Optional[str]) -> Optional[str]:
     if not isinstance(value, str):
         return None
     token = re.sub(r"[^a-z0-9]+", "_", value.strip().lower()).strip("_")
+    if token == "wrong_due_date":
+        return "wrong_date"
     if token in _FEEDBACK_KINDS or token in _REVIEW_ONLY_FEEDBACK_KINDS:
         return token
     if re.fullmatch(r"satisfaction_[a-z0-9]{1,16}", token):
@@ -858,7 +945,7 @@ def _build_feedback_record(request: FeedbackRequest, http_request: Request) -> D
     event_id = _stable_feedback_event_id(request, install_id, kind, body)
     received_at = int(time.time() * 1000)
     body_hash = hashlib.sha1(body.encode("utf-8")).hexdigest()[:16]
-    user_agent = re.sub(r"[\x00-\x1f]", "", http_request.headers.get("user-agent", ""))[:200]
+    user_agent = "okhttp" if "okhttp" in http_request.headers.get("user-agent", "").lower() else "other"
     return {
         "id": event_id,
         "received_at": received_at,
@@ -949,11 +1036,11 @@ def _gcs_feedback_exists_or_write(record: Dict[str, Any]) -> bool:
     line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
     try:
         # Atomic create across Cloud Run replicas. A retry can only acknowledge its own record.
-        blob.upload_from_string(line, content_type="application/json", if_generation_match=0)
+        blob.upload_from_string(line, content_type="application/json", if_generation_match=0, timeout=3.0, retry=None)
     except Exception as exc:
         if getattr(exc, "code", None) != 412:
             raise
-        prior = json.loads(blob.download_as_text(encoding="utf-8"))
+        prior = json.loads(blob.download_as_text(encoding="utf-8", timeout=3.0, retry=None))
         if prior.get("installId") != record.get("installId") or prior.get("id") != record.get("id"):
             raise FeedbackRejected(409, "feedback id conflict") from exc
     return True
@@ -976,8 +1063,14 @@ def _write_feedback_unlocked(record: Dict[str, Any]) -> bool:
 def _persist_feedback(record: Dict[str, Any]) -> str:
     """Return a durable event id or fail closed."""
     event_id = str(record["id"])
+    # GCS create-only writes are atomic across all workers. A process lock
+    # around a remote call would serialize unrelated customers on one replica.
+    if FEEDBACK_GCS_BUCKET:
+        if not _write_feedback_unlocked(record):
+            raise FeedbackPersistError("feedback storage unavailable")
+        return event_id
     with FEEDBACK_LOCK:
-        if not FEEDBACK_GCS_BUCKET and not os.getenv("K_SERVICE"):
+        if not os.getenv("K_SERVICE"):
             existing = _read_local_feedback_unlocked(event_id)
             if existing is not None and existing.get("id"):
                 if existing.get("installId") != record.get("installId"):
@@ -1088,7 +1181,7 @@ def _delete_gcs_feedback(install_id: str) -> int:
                     blob.delete()
                     deleted += 1
             except Exception as exc:  # noqa: BLE001
-                logger.warning("GCS blob deletion failed for %s: %s", blob.name, exc)
+                logger.warning("GCS feedback deletion failed: %s", type(exc).__name__)
     except Exception as exc:  # noqa: BLE001
         logger.warning("GCS feedback deletion listing failed: %s", exc)
     return deleted
@@ -1117,14 +1210,25 @@ def _local_entitlement_path(blob_name: str) -> Path:
 
 def _read_entitlement_blob(blob_name: str) -> Optional[Dict[str, Any]]:
     client = _gcs_client()
+    if os.getenv("K_SERVICE") and (client is None or not FEEDBACK_GCS_BUCKET):
+        raise HTTPException(503, "Entitlement storage unavailable")
     if client is not None and FEEDBACK_GCS_BUCKET:
         try:
             bucket = client.bucket(FEEDBACK_GCS_BUCKET)
             blob = bucket.blob(blob_name)
-            if blob.exists():
-                return json.loads(blob.download_as_text(encoding="utf-8"))
+            # A direct download avoids a second round trip for every entitlement.
+            return json.loads(blob.download_as_text(
+                encoding="utf-8", timeout=_entitlement_io_timeout(), retry=None,
+            ))
         except Exception as exc:  # noqa: BLE001
-            logger.warning("GCS entitlement read failed for %s: %s", blob_name, exc)
+            from google.api_core.exceptions import NotFound
+
+            if not isinstance(exc, NotFound):
+                logger.warning("GCS entitlement read failed: %s", type(exc).__name__)
+                if os.getenv("K_SERVICE"):
+                    raise HTTPException(503, "Entitlement storage unavailable") from None
+            if os.getenv("K_SERVICE"):
+                return None
     path = _local_entitlement_path(blob_name)
     if path.exists():
         try:
@@ -1212,19 +1316,25 @@ def _write_entitlement(record: Dict[str, Any]) -> None:
         record.get("firebaseUid"),
     )
     client = _gcs_client()
-    with ENTITLEMENT_LOCK:
-        for blob_name in blob_names:
-            wrote_gcs = False
-            if client is not None and FEEDBACK_GCS_BUCKET:
-                try:
-                    client.bucket(FEEDBACK_GCS_BUCKET).blob(blob_name).upload_from_string(
-                        line,
-                        content_type="application/json",
-                    )
-                    wrote_gcs = True
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("GCS entitlement write failed for %s: %s", blob_name, exc)
-            if not wrote_gcs:
+    for blob_name in blob_names:
+        wrote_gcs = False
+        if client is not None and FEEDBACK_GCS_BUCKET:
+            try:
+                client.bucket(FEEDBACK_GCS_BUCKET).blob(blob_name).upload_from_string(
+                    line,
+                    content_type="application/json",
+                    timeout=_entitlement_io_timeout(),
+                    retry=None,
+                )
+                wrote_gcs = True
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("GCS entitlement write failed: %s", type(exc).__name__)
+        if not wrote_gcs:
+            if os.getenv("K_SERVICE"):
+                raise HTTPException(503, "Entitlement storage unavailable")
+            # Only local file writes need this process lock. Holding it during
+            # network I/O stalls unrelated users when storage is slow.
+            with ENTITLEMENT_LOCK:
                 path = _local_entitlement_path(blob_name)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(line, encoding="utf-8")
@@ -1592,7 +1702,8 @@ def _play_validation_error(exc: Exception) -> PlayValidationResult:
         if isinstance(status, int) and status >= 500:
             logger.warning("Play purchase validation service failure: status=%s", status)
             return PlayValidationResult(status="unavailable", valid=None)
-    logger.warning("Play purchase validation unavailable: %s", exc)
+    # HttpError text can include a request URL containing the purchase token.
+    logger.warning("Play purchase validation unavailable: %s", type(exc).__name__)
     return PlayValidationResult(status="unavailable", valid=None)
 
 
@@ -1601,7 +1712,7 @@ def _validate_subscription_purchase(req: PurchaseVerifyRequest) -> PlayValidatio
         result = _android_publisher_service().purchases().subscriptionsv2().get(
             packageName=req.packageName or PLAY_PACKAGE_NAME,
             token=req.purchaseToken,
-        ).execute()
+        ).execute(num_retries=0)
         matching_items = [
             item
             for item in result.get("lineItems", [])
@@ -1641,9 +1752,9 @@ def _validate_one_time_purchase(req: PurchaseVerifyRequest) -> PlayValidationRes
             packageName=req.packageName or PLAY_PACKAGE_NAME,
             productId=req.productId,
             token=req.purchaseToken,
-        ).execute()
-        state = result.get("purchaseState", 0)
-        return PlayValidationResult(status="verified", valid=state == 0, product_type="inapp")
+        ).execute(num_retries=0)
+        state = result.get("purchaseState")
+        return PlayValidationResult(status="verified", valid=type(state) is int and state == 0, product_type="inapp")
     except Exception as exc:  # noqa: BLE001
         result = _play_validation_error(exc)
         result.product_type = "inapp"
@@ -1651,13 +1762,35 @@ def _validate_one_time_purchase(req: PurchaseVerifyRequest) -> PlayValidationRes
 
 
 def _validate_play_purchase(req: PurchaseVerifyRequest) -> PlayValidationResult:
-    if req.productType == "subs" or req.productId == PRO_YEARLY_PRODUCT_ID:
+    if (req.packageName and req.packageName != PLAY_PACKAGE_NAME) or req.productId not in {
+        PRO_YEARLY_PRODUCT_ID, PRO_LIFETIME_PRODUCT_ID,
+    }:
+        return PlayValidationResult(status="invalid", valid=False)
+    if req.productId == PRO_YEARLY_PRODUCT_ID:
         return _validate_subscription_purchase(req)
     return _validate_one_time_purchase(req)
 
 
 @api_router.post("/purchases/verify", response_model=PurchaseVerifyResponse)
 def verify_purchase(request: PurchaseVerifyRequest) -> Dict[str, Any]:
+    started = time.monotonic()
+    deadline_token = _PURCHASE_DEADLINE.set(started + 8.0)
+    status = "error"
+    model_state = _MODELS is not None
+    try:
+        response = _verify_purchase(request)
+        status = response["validationStatus"]
+        return response
+    finally:
+        _PURCHASE_DEADLINE.reset(deadline_token)
+        _emit_structured_log("purchase_verification", {
+            "validation_status": status,
+            "models_loaded_at_start": model_state,
+            "elapsed_ms": round((time.monotonic() - started) * 1000),
+        }, severity="WARNING" if status in {"error", "unavailable"} else "INFO")
+
+
+def _verify_purchase(request: PurchaseVerifyRequest) -> Dict[str, Any]:
     validation = _validate_play_purchase(request)
     record = _load_entitlement(request.installId, request.firebaseUid)
     if validation.valid is False:
@@ -1716,7 +1849,9 @@ def delete_user_me(
     )
 
 
-def extract_heuristic_features(text: str, sender: Optional[str]) -> np.ndarray:
+def extract_heuristic_features(text: str, sender: Optional[str]) -> Any:
+    import numpy as np
+
     text = text or ""
     sender = sender or ""
     features = [1.0 if pattern.search(text) else 0.0 for pattern in TEXT_PATTERNS]
@@ -1725,8 +1860,10 @@ def extract_heuristic_features(text: str, sender: Optional[str]) -> np.ndarray:
     return np.asarray(features, dtype=np.float32)
 
 
-def build_feature_matrix(text: str, sender: Optional[str]) -> csr_matrix:
-    tfidf = VECTORIZER.transform([text])
+def build_feature_matrix(text: str, sender: Optional[str]) -> Any:
+    from scipy.sparse import csr_matrix, hstack
+
+    tfidf = _models()[0].transform([text])
     heuristics = extract_heuristic_features(text, sender).reshape(1, -1)
     heuristics_sparse = csr_matrix(heuristics)
     return hstack([tfidf, heuristics_sparse], format="csr")
@@ -1786,23 +1923,16 @@ def build_messages(sender: Optional[str], sms_text: str) -> List[Dict[str, str]]
 
 
 def call_groq(messages: List[Dict[str, str]]) -> Dict[str, Any]:
-    response = REQUEST_SESSION.post(
-        "https://api.groq.com/openai/v1/chat/completions",
-        headers={
-            "Authorization": f"Bearer {GROQ_API_KEY}",
-            "Content-Type": "application/json",
-        },
-        json={
-            "model": GROQ_MODEL,
-            "messages": messages,
-            "temperature": 0.0,
-            "max_tokens": 256,
-            "response_format": {"type": "json_object"},
-        },
-        timeout=GROQ_TIMEOUT,
+    kwargs: Dict[str, Any] = {
+        "temperature": 0.0,
+        "max_tokens": GROQ_MAX_TOKENS,
+    }
+    if GROQ_REASONING_EFFORT is not None:
+        kwargs["reasoning_effort"] = GROQ_REASONING_EFFORT
+    return GROQ_TRANSPORT.post_chat_completions(
+        messages,
+        **kwargs,
     )
-    response.raise_for_status()
-    return response.json()
 
 
 def extract_prediction(raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -2016,7 +2146,7 @@ def app_config(
 def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
-        modelsLoaded=all([VECTORIZER, LGB_ISOTP, LGB_PHISH]),
+        modelsLoaded=all(model is not None for model in _models()),
         groqModel=GROQ_MODEL,
     )
 
@@ -2085,7 +2215,8 @@ def _classify_impl(request: ClassifyRequest, http_request: Optional[Request]) ->
     # Build feature matrix for ML (sparse; LightGBM accepts CSR)
     feature_matrix = build_feature_matrix(model_text, request.sender)
 
-    phish_probs = LGB_PHISH.predict_proba(feature_matrix)[0]
+    _, otp_model, phish_model = _models()
+    phish_probs = phish_model.predict_proba(feature_matrix)[0]
     phish_prob = float(phish_probs[1])
     is_phishing_ml = phish_prob >= PHISH_THRESHOLD
     is_phishing = is_phishing_ml
@@ -2115,7 +2246,7 @@ def _classify_impl(request: ClassifyRequest, http_request: Optional[Request]) ->
     else:
         # Low confidence or no heuristic match - use ML
         reasons.append("Heuristics inconclusive; falling back to ML is_otp score")
-        isotp_probs = LGB_ISOTP.predict_proba(feature_matrix)[0]
+        isotp_probs = otp_model.predict_proba(feature_matrix)[0]
         isotp_prob = float(isotp_probs[1])
         is_otp = isotp_prob >= OTP_THRESHOLD
         classification_path = "lightgbm"
