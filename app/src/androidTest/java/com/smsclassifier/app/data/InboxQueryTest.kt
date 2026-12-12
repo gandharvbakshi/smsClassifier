@@ -13,6 +13,30 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class InboxQueryTest {
     @Test
+    fun importAndDeliveryKeepOnePhysicalRowWithoutMergingDistinctProviderIds() = runBlocking {
+        val db = Room.inMemoryDatabaseBuilder(
+            InstrumentationRegistry.getInstrumentation().targetContext, AppDatabase::class.java
+        ).build()
+        try {
+            val dao = db.messageDao()
+            val original = MessageEntity(sender = "Demo", body = "test", ts = 42, sourceProviderId = 71)
+            val id = dao.persistProviderMessage(original, true)
+            val arriving = original.copy(isPhishing = true, phishScore = 0.95f)
+            assertEquals(id, dao.persistProviderMessage(arriving, false))
+            assertEquals(true, dao.getById(id)!!.isPhishing)
+            assertEquals(-1L, dao.persistProviderMessage(original, true))
+            dao.saveUserDecision(id, null, null, false, 0f, false, true)
+            dao.persistProviderMessage(arriving, false)
+            assertEquals(false, dao.getById(id)!!.isPhishing)
+            assertTrue(dao.persistProviderMessage(arriving.copy(sourceProviderId = 72), true) != id)
+            assertEquals(1, dao.countBySourceProviderId(71))
+            assertEquals(1, dao.countBySourceProviderId(72))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
     fun matchingPreviewUnreadAndCorrectionsSurviveBackgroundUpdates() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val db = Room.inMemoryDatabaseBuilder(context, AppDatabase::class.java).build()

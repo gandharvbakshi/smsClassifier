@@ -62,7 +62,7 @@ class OrganizerScreensTest {
                 val open: (Long) -> Unit = { nav.navigate("detail/$it") }
                 Scaffold(bottomBar = { MainBottomBar(nav) }) { padding ->
                     NavHost(nav, startDestination = "inbox", modifier = Modifier.padding(padding)) {
-                        composable("inbox") { InboxScreen(inbox, open, {}, {}, {}) }
+                        composable("inbox") { InboxScreen(inbox, open, open, {}, {}) }
                         composable("upcoming") { UpcomingScreen(db, open) }
                         composable("flagged") { FlaggedScreen(inbox, open) }
                         composable("detail/{id}") {
@@ -89,11 +89,11 @@ class OrganizerScreensTest {
         visible("Anika")
         visible("Suspicious")
         capture("01-inbox")
-        rule.onNodeWithText("Transactions").performClick()
+        rule.onNodeWithText("Transactions").performScrollTo().performClick()
         visible("RiverBank bill")
         rule.onNodeWithText("Anika").assertDoesNotExist()
         capture("02-transactions")
-        rule.onNodeWithText("All").performClick()
+        rule.onNodeWithText("All").performScrollTo().performClick()
         visible("Anika")
         rule.onNodeWithText("Suspicious  ·  Review first").performClick()
         visible("Verify independently")
