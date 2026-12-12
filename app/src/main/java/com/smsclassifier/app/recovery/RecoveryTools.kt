@@ -108,7 +108,12 @@ fun RecoveryTools(database: AppDatabase) {
         val pkg = pendingSave.take()
         if (uri == null || pkg == null) {
             pkg?.ciphertext?.fill(0)
-            if (uri == null) show("Save cancelled. No file was written.", error = false)
+            busy = false
+            if (uri == null) {
+                show("Save cancelled. No file was written.", error = false)
+            } else {
+                show(RecoveryFailure.IoFailure.userMessage(), error = true)
+            }
         } else {
             val bytes = pkg.ciphertext
             val ctx = contextState.value
@@ -142,6 +147,7 @@ fun RecoveryTools(database: AppDatabase) {
 
     val openDoc = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) {
+            busy = false
             show("No file selected.", error = false)
         } else {
             val ctx = contextState.value
@@ -298,22 +304,36 @@ fun RecoveryTools(database: AppDatabase) {
                     val outcome = try {
                         buildSealed(db, pass, fromTs, toTs, phone, device)
                     } catch (cancelled: CancellationException) {
+                        busy = false
                         throw cancelled
                     } catch (_: Exception) {
                         null
                     } finally {
                         pass.fill('\u0000')
-                        busy = false
                     }
                     if (outcome == null) {
+                        busy = false
                         show("Could not read messages already stored in this app.", error = true)
                     } else {
                         when (outcome) {
                             is RecoveryOutcome.Ok -> {
                                 pendingSave.store(outcome.value)
-                                createDoc.launch("sms-local-archive.smsr")
+                                try {
+                                    createDoc.launch("sms-local-archive.smsr")
+                                } catch (cancelled: CancellationException) {
+                                    pendingSave.clear()
+                                    busy = false
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    pendingSave.clear()
+                                    busy = false
+                                    show(RecoveryFailure.IoFailure.userMessage(), error = true)
+                                }
                             }
-                            is RecoveryOutcome.Err -> show(outcome.failure.userMessage(), error = true)
+                            is RecoveryOutcome.Err -> {
+                                busy = false
+                                show(outcome.failure.userMessage(), error = true)
+                            }
                         }
                     }
                 }
@@ -329,7 +349,16 @@ fun RecoveryTools(database: AppDatabase) {
                     show(RecoveryFailure.WeakPassword.userMessage(), error = true)
                     return@Button
                 }
-                openDoc.launch(arrayOf("*/*"))
+                busy = true
+                try {
+                    openDoc.launch(arrayOf("*/*"))
+                } catch (cancelled: CancellationException) {
+                    busy = false
+                    throw cancelled
+                } catch (_: Exception) {
+                    busy = false
+                    show(RecoveryFailure.IoFailure.userMessage(), error = true)
+                }
             },
             enabled = !busy,
             modifier = Modifier.fillMaxWidth()

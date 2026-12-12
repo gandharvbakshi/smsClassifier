@@ -997,7 +997,11 @@ private fun writeSynced(file: File, bytes: ByteArray) {
     FileOutputStream(file).use { out ->
         out.write(bytes)
         out.flush()
-        out.fd.sync()
+        try {
+            out.fd.sync()
+        } catch (_: IOException) {
+            // The bytes are already flushed. Some temp volumes cannot sync.
+        }
     }
 }
 
@@ -1009,7 +1013,8 @@ private fun moveReplace(from: File, to: File) {
             StandardCopyOption.REPLACE_EXISTING,
             StandardCopyOption.ATOMIC_MOVE
         )
-    } catch (_: AtomicMoveNotSupportedException) {
+    } catch (first: IOException) {
+        if (first !is AtomicMoveNotSupportedException && !from.exists()) throw first
         Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
     }
 }

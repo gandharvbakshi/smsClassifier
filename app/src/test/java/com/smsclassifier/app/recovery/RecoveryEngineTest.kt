@@ -595,12 +595,17 @@ class RecoveryEngineTest {
                             RecoveryEngine.commit(archive, false, sealed, pass, false, "")
                         }.requireFailure()
                     )
-                    assertEquals(
-                        RecoveryFailure.NoArchive,
-                        withPassword { pass ->
-                            RecoveryEngine.browse(RecoveryArchive(File("missing-synthetic-archive-dir")), pass, false, "")
-                        }.requireFailure()
-                    )
+                    val empty = Files.createTempDirectory("synthetic-sms-missing").toFile()
+                    try {
+                        assertEquals(
+                            RecoveryFailure.NoArchive,
+                            withPassword { pass ->
+                                RecoveryEngine.browse(RecoveryArchive(empty), pass, false, "")
+                            }.requireFailure()
+                        )
+                    } finally {
+                        empty.deleteRecursively()
+                    }
                 }
             } finally {
                 sealed.fill(0)
