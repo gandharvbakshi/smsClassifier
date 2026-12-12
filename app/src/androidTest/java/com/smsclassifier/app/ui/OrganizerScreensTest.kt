@@ -38,6 +38,7 @@ class OrganizerScreensTest {
         val detail = DetailViewModel(db, context)
         val now = System.currentTimeMillis()
         val due = LocalDate.now().plusDays(3).format(DateTimeFormatter.ISO_LOCAL_DATE)
+        val prior = LocalDate.now().minusDays(27).format(DateTimeFormatter.ISO_LOCAL_DATE)
         val examples = listOf(
             "Orchid" to "Your login OTP is 482915. Do not share this code with anyone.",
             "Anika" to "Meet you at the bookshop at 5?",
@@ -46,12 +47,13 @@ class OrganizerScreensTest {
             "Dev" to "I picked up the tickets. See you there!",
             "VM-METRO-T" to "Your metro pass has been renewed for 30 days.",
             "AD-ORCHID-P" to "Weekend discount on fresh flowers. Shop now.",
-            "Leela" to "Thanks for sending the pictures!"
+            "Leela" to "Thanks for sending the pictures!",
+            "AX-RIVBNK-T" to "Your RiverBank bill of Rs. 1,950 is due on $prior."
         )
         runBlocking {
             examples.forEachIndexed { i, (sender, body) ->
-                db.messageDao().insert(MessageEntity(id = i + 1L, threadId = i + 1L,
-                    ts = now - i * 180_000L - 1000, sender = sender, body = body, read = i > 3,
+                db.messageDao().insert(MessageEntity(id = i + 1L, threadId = if (i == 8) 4L else i + 1L,
+                    ts = now - (if (i == 8) 30L * 86400000 else i * 180_000L) - 1000, sender = sender, body = body, read = i > 3,
                     isOtp = i == 0, otpIntent = if (i == 0) "LOGIN_OTP" else null,
                     reviewed = true, isPhishing = i == 2, phishScore = if (i == 2) 0.91f else 0.01f))
             }
@@ -63,7 +65,7 @@ class OrganizerScreensTest {
                 Scaffold(bottomBar = { MainBottomBar(nav) }) { padding ->
                     NavHost(nav, startDestination = "inbox", modifier = Modifier.padding(padding)) {
                         composable("inbox") { InboxScreen(inbox, open, open, {}, {}) }
-                        composable("upcoming") { UpcomingScreen(db, open) }
+                        composable("upcoming") { UpcomingScreen(db, open, pro = true) }
                         composable("flagged") { FlaggedScreen(inbox, open) }
                         composable("detail/{id}") {
                             DetailScreen(it.arguments!!.getString("id")!!.toLong(), detail,
@@ -102,7 +104,16 @@ class OrganizerScreensTest {
         visible("Anika")
         rule.onNodeWithText("Upcoming").performClick()
         visible("Remind me")
+        visible("higher than last notice")
         capture("04-upcoming")
+        rule.onNodeWithText("higher than last notice", substring = true).performClick()
+        visible("Watch biller")
+        capture("06-history")
+        rule.onNodeWithText("Watch biller").performClick()
+        visible("Watching")
+        rule.onNodeWithContentDescription("Remind me about RiverBank").performClick()
+        visible("1 day early")
+        rule.onNodeWithText("Not now").performClick()
         rule.onNodeWithText("Protection").performClick()
         visible("Suspicious messages")
         capture("05-protection")

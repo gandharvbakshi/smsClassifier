@@ -34,19 +34,36 @@ internal object UpcomingEngine {
         }
         val trustedResolution = UpcomingDuplicatePolicy.resolve(trusted)
         val untrustedResolution = UpcomingDuplicatePolicy.resolve(untrusted)
-        val trustedPairs = trustedResolution.kept.map { it.notice.merchantKey to it.notice.kind }.toSet()
+        val trustedPairs = trustedResolution.kept.map { Triple(it.message.sender, it.notice.merchantKey, it.notice.kind) }.toSet()
         val extras = untrustedResolution.kept.filter { item ->
-            val key = occurrenceKey(
+            val key = item.message.sender + "|" + occurrenceKey(
                 item.notice.kind,
                 item.notice.merchantKey,
                 item.notice.amountPaise,
                 item.notice.dueDate.toEpochDay()
             )
             key !in trustedResolution.cancelledKeys &&
-                (item.notice.merchantKey to item.notice.kind) !in trustedPairs
+                Triple(item.message.sender, item.notice.merchantKey, item.notice.kind) !in trustedPairs
+        }
+        // Compare dated notices from the same sender only. These are bills, not evidence of payment.
+        val history = trustedResolution.kept.groupBy {
+            Triple(it.message.sender, it.notice.merchantKey, it.notice.kind)
         }
         return (trustedResolution.kept + extras).mapNotNull { resolved ->
-            toRow(resolved, prefs, today)
+            val row = toRow(resolved, prefs, today) ?: return@mapNotNull null
+            if (!row.canRemind) return@mapNotNull row
+            val previous = history[Triple(row.message.sender, row.merchantKey, row.kind)].orEmpty()
+                .filter { it.message.id != row.message.id }
+                .map { earlier ->
+                    val correction = prefs.byMessageId[earlier.message.id]
+                    PreviousNotice(earlier.message.id,
+                        correction?.dueEpochDay?.let { LocalDate.ofEpochDay(it) } ?: earlier.notice.dueDate,
+                        correction?.amountPaise ?: earlier.notice.amountPaise)
+                }
+                .filter { it.date < today && it.date < row.dueDate }
+                .groupBy { it.date }.values.mapNotNull { it.singleOrNull() }
+                .sortedByDescending { it.date }.take(12)
+            row.copy(earlier = previous)
         }.sortedWith(compareBy({ it.dueDate }, { it.merchantKey }, { it.message.id }))
     }
 
@@ -72,7 +89,8 @@ internal object UpcomingEngine {
             amountPaise = amount,
             dueDate = due,
             canRemind = canRemind,
-            remindOn = pref.remind && canRemind
+            remindOn = pref.remind && canRemind,
+            daysEarly = pref.daysEarly
         )
     }
 }

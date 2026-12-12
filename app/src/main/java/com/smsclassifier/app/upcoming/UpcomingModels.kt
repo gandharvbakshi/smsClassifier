@@ -28,6 +28,8 @@ internal data class UpcomingCancellation(
     val dueDate: LocalDate
 )
 
+internal data class PreviousNotice(val messageId: Long, val date: LocalDate, val paise: Long)
+
 internal data class UpcomingRow(
     val message: MessageEntity,
     val kind: UpcomingKind,
@@ -36,15 +38,20 @@ internal data class UpcomingRow(
     val amountPaise: Long,
     val dueDate: LocalDate,
     val canRemind: Boolean,
-    val remindOn: Boolean
+    val remindOn: Boolean,
+    val daysEarly: Int = 0,
+    val earlier: List<PreviousNotice> = emptyList()
 ) {
     val amountLabel: String get() = formatInrPaise(amountPaise)
 
+    val watchKey: String
+        get() = upcomingWorkName(kind, message.sender + "|" + merchantKey, 0L, 0L)
+
     val uniqueName: String
-        get() = upcomingWorkName(kind, merchantKey, amountPaise, dueDate.toEpochDay())
+        get() = upcomingWorkName(kind, message.sender + "|" + merchantKey, amountPaise, dueDate.toEpochDay())
 
     val contentToken: String
-        get() = "${message.id}|${kind.name}|$merchantKey|$amountPaise|${dueDate.toEpochDay()}"
+        get() = "${message.id}|${kind.name}|$merchantKey|$amountPaise|${dueDate.toEpochDay()}|$daysEarly"
 }
 
 internal fun merchantKey(merchant: String): String {

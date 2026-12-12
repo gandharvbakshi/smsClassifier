@@ -13,7 +13,7 @@ internal data class DuplicateResolution(
 )
 
 /**
- * Same merchant, amount, date, and kind collapse to the newest incoming SMS.
+ * Same sender, merchant, amount, date, and kind collapse to the newest incoming SMS.
  * A newer SMS replaces or cancels an older one only when it states the old
  * amount and date, or states the full cancellation.
  */
@@ -27,7 +27,7 @@ internal object UpcomingDuplicatePolicy {
         for (message in ordered) {
             val cancellation = UpcomingNoticeParser.parseCancellation(message.body)
             if (cancellation != null) {
-                val key = occurrenceKey(
+                val key = message.sender + "|" + occurrenceKey(
                     cancellation.kind,
                     cancellation.merchantKey,
                     cancellation.amountPaise,
@@ -44,7 +44,7 @@ internal object UpcomingDuplicatePolicy {
             val previousAmount = notice.revisionOfAmountPaise
             val previousDate = notice.revisionOfDate
             if (previousAmount != null && previousDate != null) {
-                val oldKey = occurrenceKey(
+                val oldKey = message.sender + "|" + occurrenceKey(
                     notice.kind,
                     notice.merchantKey,
                     previousAmount,
@@ -56,7 +56,7 @@ internal object UpcomingDuplicatePolicy {
                     removed.add(oldKey)
                 }
             }
-            val key = occurrenceKey(
+            val key = message.sender + "|" + occurrenceKey(
                 notice.kind,
                 notice.merchantKey,
                 notice.amountPaise,

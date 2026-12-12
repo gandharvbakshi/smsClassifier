@@ -127,7 +127,7 @@ fun PaywallScreen(
                 fontWeight = FontWeight.Bold
             )
             Text(
-                text = "Pro adds cloud checks for suspicious texts and links. Inbox folders, local scam warnings, OTPs and basic reminders stay free.",
+                text = "Compare earlier bill notices, watch billers and get alerts 1 or 3 days early. Pro also includes cloud checks for texts and links. Inbox folders, local warnings, OTPs and due-date reminders stay free.",
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -224,7 +224,7 @@ fun PaywallScreen(
             }
             if (!BuildConfig.DEBUG && productDetails == null) {
                 Text(
-                    text = "Price loads when the Play subscription \"${PlayBillingRepository.SKU_PRO_YEARLY}\" is active in Play Console.",
+                    text = "Google Play could not load the price. Check your connection and try again.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error
                 )

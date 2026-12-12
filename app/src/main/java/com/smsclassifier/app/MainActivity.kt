@@ -482,6 +482,8 @@ class MainActivity : ComponentActivity() {
                         composable("upcoming") {
                             com.smsclassifier.app.upcoming.UpcomingScreen(
                                 database = database,
+                                pro = AppContainer.entitlementManager.isPro(),
+                                onUpgrade = { navController.navigate("paywall/upcoming") },
                                 onOpen = { id -> navController.navigate("detail/$id") },
                                 onFeedback = { message, kind ->
                                     lifecycleScope.launch {

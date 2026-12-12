@@ -1,26 +1,27 @@
-SMS Classifier is a default SMS app built to make OTPs easier to find and risky texts easier to review.
+SMS Classifier is a default SMS app for Android. Find a login code, look up an old payment message or check a suspicious request before you reply.
 
-Use it as your texting app to import and organize SMS on your phone. OTP sorting and purpose labels run on-device for everyone. Trial and Pro add cloud scam warnings and risk analysis.
+A clearer inbox
 
-What it helps with
+• Keep personal messages, transactions and promotions in separate folders. All messages are still searchable.
+• Filter unread texts, pin a conversation or star a message you’ll need later.
+• Copy a recent OTP from the inbox when there’s no warning. For a suspicious message, review the warning first.
 
-- Find OTPs quickly and copy codes in one tap.
-- Review scam-like SMS with warning labels and reasons.
-- Separate OTP, safe, suspicious, and review-needed messages.
-- Spot risky links, urgent payment pressure, and sender tricks.
-- Keep basic sorting local if you do not want Pro cloud checks.
-- Export your data or delete local app data from Settings.
+Check a request before you act
 
-Privacy and control
+Local checks look for common scam patterns, including urgent requests to update KYC or share a code. Open Protection to review flagged texts, see why a message looks risky and find reporting options in India. A warning can be wrong. An unflagged message can still be a scam. Verify requests through an official app or a number you know.
 
-SMS Classifier needs to become your default SMS app for full SMS features. Your messages are stored in the app's local database so the inbox can work on your device.
+Remember bills and upcoming debits
 
-Free mode uses local OTP detection and purpose labels. During the 14-day Pro trial and while Pro is active, cloud classification can send message text and sender information over HTTPS to the app's backend to analyse scam risk. Optional mistake reports are redacted before upload and are off unless you turn them on. Usage diagnostics and crash reports are controlled in Settings. The app does not use ads or the Android advertising ID.
+Upcoming looks for supported bill and pre-debit notices with a clear amount and date. Check the original SMS, correct a date or amount, mark a bill paid or turn on a due-date reminder. Notifications must be enabled. Android can delay reminders. The app cannot make payments, cancel mandates or see bills that never arrive by SMS.
 
-Free, trial, and Pro
+One optional Pro subscription
 
-You can start with a 14-day Pro trial or continue with Basic mode. Pro is an annual Google Play subscription priced at ₹199/year in India and renews yearly unless you cancel in Play Store.
+In India, Pro costs ₹199 a year and renews annually unless cancelled in Google Play. Compare earlier notices from the same sender, watch billers and set reminders one or three days early. Pro also adds cloud checks for suspicious messages and links. Eligible users can start a 14-day trial without a payment method. The trial ends automatically. Subscribing is a separate choice.
 
-Important
+Your messages and your choices
 
-SMS Classifier is a decision aid and may be wrong. Always verify suspicious messages before opening links, sharing OTPs, or making payments. MMS media support is limited.
+Set SMS Classifier as your default SMS app for full texting features. Your existing SMS stay on your phone. RCS chats do not transfer and MMS support is limited. You can switch back in Android’s Default apps settings.
+
+Free sorting and basic warnings run on your phone. During a trial or Pro subscription, cloud analysis can send message text and sender information to our server over HTTPS. Optional feedback sharing is off by default and uses redacted reports. Manage diagnostics in Settings.
+
+You can save an encrypted file of supported texts. Restoring creates a private, read-only archive inside the app. It does not replace messages in the phone’s inbox.

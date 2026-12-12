@@ -48,7 +48,7 @@ internal object UpcomingSchedulePolicy {
             uniqueName = row.uniqueName,
             messageId = row.message.id,
             contentToken = row.contentToken,
-            fireAtMillis = fireAt(row.dueDate, zone),
+            fireAtMillis = fireAt(row.dueDate.minusDays(row.daysEarly.toLong()), zone),
             title = reminderTitle(row.merchant),
             text = reminderText(row, locale)
         )
@@ -83,7 +83,7 @@ internal object UpcomingDeliveryPolicy {
                 candidate.contentToken == contentToken &&
                 candidate.remindOn
         } ?: return DeliveryDecision.Drop
-        val fire = UpcomingSchedulePolicy.fireAt(row.dueDate, zone)
+        val fire = UpcomingSchedulePolicy.fireAt(row.dueDate.minusDays(row.daysEarly.toLong()), zone)
         val end = row.dueDate.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
         if (nowMillis >= end) return DeliveryDecision.Drop
         val plan = UpcomingSchedulePolicy.planFor(row, zone, locale)

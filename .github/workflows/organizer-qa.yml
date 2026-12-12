@@ -39,6 +39,14 @@ jobs:
           profile: pixel_6
           disable-animations: true
           script: bash scripts/qa/device-check.sh
+      - name: Export synthetic emulator frames for store review
+        if: success() && github.ref == 'refs/heads/qa/organizer-1.3.0'
+        run: |
+          # Public listing material only, captured in this job on the disposable emulator.
+          for frame in synthetic-screens/0[1-6]-*.png; do
+            echo "PLAY_FRAME $(basename "$frame") $(sha256sum "$frame" | cut -d' ' -f1)"
+            base64 -w 3000 "$frame" | sed 's/^/PLAY_PNG /'
+          done
       - uses: actions/upload-artifact@v6
         if: always()
         with:

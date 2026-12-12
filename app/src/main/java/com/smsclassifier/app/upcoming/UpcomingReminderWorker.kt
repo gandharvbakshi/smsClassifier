@@ -63,7 +63,16 @@ class UpcomingReminderWorker(
                     Result.success()
                 }
                 is DeliveryDecision.Notify -> {
-                    UpcomingReminderNotifier.show(applicationContext, decision.plan)
+                    // Work may be re-enqueued when a screen is reopened. Never replay a delivered alert.
+                    val delivered = applicationContext.getSharedPreferences("delivered_reminders", Context.MODE_PRIVATE)
+                    val marker = "$uniqueName-$messageId"
+                    if (!delivered.contains(marker) && UpcomingReminderNotifier.show(applicationContext, decision.plan)) {
+                        val edit = delivered.edit()
+                        delivered.all.forEach { (key, value) ->
+                            if (value is Long && value < now - TimeUnit.DAYS.toMillis(420)) edit.remove(key)
+                        }
+                        edit.putLong(marker, now).apply()
+                    }
                     Result.success()
                 }
             }
@@ -132,19 +141,19 @@ internal object UpcomingReminderScheduler {
 internal object UpcomingReminderNotifier {
     private const val CHANNEL_ID = "upcoming_reminders"
 
-    fun show(context: Context, plan: ReminderPlan) {
+    fun show(context: Context, plan: ReminderPlan): Boolean {
         if (plan.text.contains("http", ignoreCase = true) || plan.title.contains("http", ignoreCase = true)) {
-            return
+            return false
         }
         val appContext = context.applicationContext
         val manager = NotificationManagerCompat.from(appContext)
-        if (!manager.areNotificationsEnabled()) return
+        if (!manager.areNotificationsEnabled()) return false
         if (
             android.os.Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(appContext, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) {
-            return
+            return false
         }
         val notificationManager = appContext.getSystemService(NotificationManager::class.java)
         notificationManager?.createNotificationChannel(
@@ -176,6 +185,7 @@ internal object UpcomingReminderNotifier {
             .setContentIntent(open)
             .build()
         manager.notify("upcoming", notificationId(plan.messageId), notification)
+        return true
     }
 
     private fun requestCode(messageId: Long): Int = (messageId xor (messageId ushr 32)).toInt()

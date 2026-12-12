@@ -234,6 +234,17 @@ def _regression_case_key(
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
+REMINDER_REVIEW_KINDS = frozenset({
+    "wrong_amount", "wrong_date", "wrong_merchant", "not_upcoming",
+    "not_recurring", "missed_reminder", "wrong_due_date",
+})
+
+
+def _review_only(row: Dict[str, Any]) -> bool:
+    return (row.get("reviewOnly") is True or row.get("feedbackGroup") == "reminder"
+            or _infer_legacy_correction_kind(row) in REMINDER_REVIEW_KINDS)
+
+
 def _queue_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     text = _sanitize_text(str(row.get("body") or row.get("text") or ""))
     sender = str(row.get("sender") or "UNKNOWN").strip()[:128] or "UNKNOWN"
@@ -241,7 +252,9 @@ def _queue_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
     feedback_kind = _infer_legacy_correction_kind(row)
-    if _is_classification_feedback(row, feedback_kind):
+    if _review_only(row):
+        feedback_group = "reminder"
+    elif _is_classification_feedback(row, feedback_kind):
         feedback_group = "classification"
     elif _is_satisfaction_feedback(row, feedback_kind):
         feedback_group = "satisfaction"
@@ -251,7 +264,14 @@ def _queue_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     expected_otp_intent = row.get("expectedOtpIntent") or row.get("correctedOtpIntent")
     if feedback_kind == "other" and expected_otp_intent:
         expected_otp = True
-    key = _case_key(sender, text, feedback_group)
+    review_only = feedback_group == "reminder"
+    if review_only:
+        expected_otp_intent = None
+    grouping = f"{feedback_group}_{feedback_kind}" if review_only else feedback_group
+    key = _case_key(sender, text, grouping)
+    version = str(row.get("clientDecisionPolicyVersion") or "")
+    metadata = row.get("verdictMetadata")
+    source = metadata.get("decisionSource") if isinstance(metadata, dict) else None
     feedback_id = str(row.get("id") or row.get("feedbackId") or key)
     source_feedback_ids = row.get("sourceFeedbackIds")
     if isinstance(source_feedback_ids, list) and source_feedback_ids:
@@ -259,12 +279,15 @@ def _queue_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     else:
         source_feedback_ids = [feedback_id]
     category = f"{feedback_group}_feedback"
-    otp_replay_eligible = _axis_replay_eligible(row, "otp", text)
-    phishing_replay_eligible = _axis_replay_eligible(row, "phishing", text)
+    otp_replay_eligible = not review_only and _axis_replay_eligible(row, "otp", text)
+    phishing_replay_eligible = not review_only and _axis_replay_eligible(row, "phishing", text)
 
     return {
         "reviewId": f"review_{key}",
         "reviewStatus": "pending",
+        "reviewOnly": review_only,
+        "clientDecisionPolicyVersion": version if re.fullmatch(r"client_feedback_decision_v[0-9]{1,4}", version) else None,
+        "verdictMetadata": {"decisionSource": source} if source in ("on_device_fallback", "stored_verdict") else None,
         "feedbackGroup": feedback_group,
         "sourceFeedbackIds": source_feedback_ids,
         "duplicateCount": 1,
@@ -399,7 +422,7 @@ def export_regression_cases(reviewed_path: Path, output_path: Path) -> Tuple[int
     skipped = 0
     emitted: Dict[str, Dict[str, Any]] = {}
     for row in _iter_json_records([reviewed_path], skip_generated=False):
-        if not _is_accepted(row):
+        if _review_only(row) or not _is_accepted(row):
             skipped += 1
             continue
         text = _sanitize_text(str(row.get("text") or row.get("body") or ""))
@@ -470,7 +493,7 @@ def export_registry_cases(reviewed_path: Path, output_path: Path) -> Tuple[int, 
     skipped = 0
     rows: Dict[str, Dict[str, Any]] = {}
     for row in _iter_json_records([reviewed_path], skip_generated=False):
-        if not _is_accepted(row):
+        if _review_only(row) or not _is_accepted(row):
             skipped += 1
             continue
         if str(row.get("privacyStatus") or "").strip().lower() != "deidentified":

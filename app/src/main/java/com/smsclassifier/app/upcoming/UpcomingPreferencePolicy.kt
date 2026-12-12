@@ -7,7 +7,8 @@ internal data class OccurrencePref(
     val remind: Boolean = false,
     val paid: Boolean = false,
     val amountPaise: Long? = null,
-    val dueEpochDay: Long? = null
+    val dueEpochDay: Long? = null,
+    val daysEarly: Int = 0
 ) {
     val isEmpty: Boolean
         get() = !remind && !paid && amountPaise == null && dueEpochDay == null
@@ -28,9 +29,10 @@ internal data class UpcomingPrefsSnapshot(
 )
 
 internal object UpcomingPreferencePolicy {
-    fun setRemind(snapshot: UpcomingPrefsSnapshot, messageId: Long, on: Boolean): UpcomingPrefsSnapshot {
+    fun setRemind(snapshot: UpcomingPrefsSnapshot, messageId: Long, on: Boolean, daysEarly: Int = 0): UpcomingPrefsSnapshot {
         return push(snapshot, messageId, if (on) ACTION_REMIND_ON else ACTION_REMIND_OFF) { pref ->
-            pref.copy(remind = on, paid = if (on) false else pref.paid)
+            pref.copy(remind = on, paid = if (on) false else pref.paid,
+                daysEarly = if (on && daysEarly in setOf(1, 3)) daysEarly else 0)
         }
     }
 
@@ -113,7 +115,8 @@ internal object UpcomingPrefsCodec {
                     if (pref.remind) "1" else "0",
                     if (pref.paid) "1" else "0",
                     pref.amountPaise?.toString() ?: "-",
-                    pref.dueEpochDay?.toString() ?: "-"
+                    pref.dueEpochDay?.toString() ?: "-",
+                    pref.daysEarly.toString()
                 ).joinToString("\t")
             )
         }
@@ -139,7 +142,8 @@ internal object UpcomingPrefsCodec {
                     },
                     previous?.amountPaise?.toString() ?: "-",
                     previous?.dueEpochDay?.toString() ?: "-",
-                    undo.ignoredMerchants.sorted().joinToString("\u001f")
+                    undo.ignoredMerchants.sorted().joinToString("\u001f"),
+                    (previous?.daysEarly ?: 0).toString()
                 ).joinToString("\t")
             )
         }
@@ -173,7 +177,8 @@ internal object UpcomingPrefsCodec {
             remind = parts[2] == "1",
             paid = parts[3] == "1",
             amountPaise = parts[4].toLongOrNull(),
-            dueEpochDay = parts[5].toLongOrNull()
+            dueEpochDay = parts[5].toLongOrNull(),
+            daysEarly = parts.getOrNull(6)?.toIntOrNull()?.takeIf { it == 1 || it == 3 } ?: 0
         )
         return id to pref
     }
@@ -190,7 +195,8 @@ internal object UpcomingPrefsCodec {
                 remind = parts[3] == "1",
                 paid = parts[4] == "1",
                 amountPaise = parts[5].toLongOrNull(),
-                dueEpochDay = parts[6].toLongOrNull()
+                dueEpochDay = parts[6].toLongOrNull(),
+                daysEarly = parts.getOrNull(8)?.toIntOrNull()?.takeIf { it == 1 || it == 3 } ?: 0
             )
         }
         val ignored = parts[7].split('\u001f').filter { it.isNotBlank() }.toSet()

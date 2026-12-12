@@ -63,9 +63,15 @@ fun UpcomingScreen(
     database: AppDatabase,
     onOpen: (Long) -> Unit,
     modifier: Modifier = Modifier,
-    onFeedback: (MessageEntity, String) -> Unit = { _, _ -> }
+    onFeedback: (MessageEntity, String) -> Unit = { _, _ -> },
+    pro: Boolean = false,
+    onUpgrade: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val watch = remember(context) { context.getSharedPreferences("bill_watch", android.content.Context.MODE_PRIVATE) }
+    var watched by remember { mutableStateOf(watch.getStringSet("keys", null)?.toSet().orEmpty()) }
+    var showWatched by remember { mutableStateOf(false) }
+    var history by remember { mutableStateOf<UpcomingRow?>(null) }
     val zone = remember { ZoneId.systemDefault() }
     val since = remember { UpcomingEngine.sinceMillis(System.currentTimeMillis(), zone) }
     val store = remember(context) { UpcomingPreferenceStore.from(context) }
@@ -115,6 +121,14 @@ fun UpcomingScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Upcoming", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.weight(1f))
+            if (pro && (watched.isNotEmpty() || showWatched)) {
+                TextButton(onClick = { showWatched = !showWatched }) {
+                    Text(if (showWatched) "All bills" else "Watching")
+                }
+            }
+        }
         if (notificationsBlocked(context)) {
             Text(
                 text = "Notifications are off, so a reminder set here cannot appear until you allow them for this app.",
@@ -163,7 +177,11 @@ fun UpcomingScreen(
                     .fillMaxWidth(),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 12.dp)
             ) {
-                rows.groupBy { it.dueDate }.forEach { (date, group) ->
+                val shown = rows.filter { !pro || !showWatched || it.watchKey in watched }
+                if (shown.isEmpty()) item {
+                    Text("No upcoming bills on your watchlist. Choose All bills to see the rest.", Modifier.padding(16.dp))
+                }
+                shown.groupBy { it.dueDate }.forEach { (date, group) ->
                     item(key = "date-$date") {
                         Text(
                             text = dateHeading(date, today),
@@ -178,6 +196,9 @@ fun UpcomingScreen(
                         UpcomingRowCard(
                             row = row,
                             reportSent = reportedId == row.message.id,
+                            pro = pro,
+                            watching = row.watchKey in watched,
+                            onHistory = { if (pro) history = row else onUpgrade() },
                             onOpen = { onOpen(row.message.id) },
                             onRemind = { turnOn ->
                                 if (turnOn) confirming = row
@@ -205,20 +226,66 @@ fun UpcomingScreen(
         )
     }
 
+    history?.takeIf { pro }?.let { selected ->
+        val current = rows?.firstOrNull { it.message.id == selected.message.id && it.canRemind }
+        if (current != null) {
+            val key = current.watchKey
+            AlertDialog(
+                onDismissRequest = { history = null },
+                title = { Text(current.merchant) },
+                text = {
+                    LazyColumn {
+                        item {
+                            Text("Earlier notices from this sender. Amounts may cover different accounts. A notice does not confirm payment.")
+                        }
+                        if (current.earlier.isEmpty()) item {
+                            Text("No earlier matching notice yet.", Modifier.padding(vertical = 12.dp))
+                        }
+                        items(current.earlier) { old ->
+                            TextButton(onClick = { history = null; onOpen(old.messageId) }) {
+                                Text(editableDate(old.date) + "   " + formatInrPaise(old.paise))
+                            }
+                        }
+                        item { Text("Watching filters Upcoming. Turn on reminders for each bill separately.") }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        watched = if (key in watched) watched - key else watched + key
+                        watch.edit().putStringSet("keys", watched).apply()
+                        history = null
+                    }) { Text(if (key in watched) "Stop watching" else "Watch biller") }
+                },
+                dismissButton = { TextButton(onClick = { history = null }) { Text("Close") } }
+            )
+        } else LaunchedEffect(selected) { history = null }
+    }
+
     confirming?.let { row ->
+        var early by remember(row.message.id) { mutableStateOf(0) }
         AlertDialog(
             onDismissRequest = { confirming = null },
             title = { Text("Remind on this phone?") },
             text = {
-                Text(
-                    "A private alert for ${row.merchant}, ${row.amountLabel}, on ${editableDate(row.dueDate)}. " +
-                        "It does not pay the bill or change a mandate."
-                )
+                Column {
+                    Text("Around 9 am on the selected day for ${row.merchant}, ${row.amountLabel}. Android may delay delivery. This cannot pay a bill or cancel a mandate.")
+                    val options = listOf(0, 1, 3).filter { row.dueDate.minusDays(it.toLong()) >= today }
+                    if (pro && options.size > 1) {
+                        options.forEach { days ->
+                            Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { early = days },
+                                verticalAlignment = Alignment.CenterVertically) {
+                                RadioButton(selected = early == days, onClick = null)
+                                Text("  " + editableDate(row.dueDate.minusDays(days.toLong())) +
+                                    when (days) { 0 -> " (due date)"; 1 -> " (1 day early)"; else -> " (3 days early)" })
+                            }
+                        }
+                    } else Text("Due date · " + editableDate(row.dueDate))
+                }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        mutate { UpcomingPreferencePolicy.setRemind(it, row.message.id, true) }
+                        mutate { UpcomingPreferencePolicy.setRemind(it, row.message.id, true, if (pro) early else 0) }
                         confirming = null
                     },
                     modifier = Modifier.heightIn(min = 48.dp)
@@ -258,6 +325,9 @@ fun UpcomingScreen(
 private fun UpcomingRowCard(
     row: UpcomingRow,
     reportSent: Boolean,
+    pro: Boolean,
+    watching: Boolean,
+    onHistory: () -> Unit,
     onOpen: () -> Unit,
     onRemind: (Boolean) -> Unit,
     onPaid: () -> Unit,
@@ -299,6 +369,24 @@ private fun UpcomingRowCard(
                     modifier = Modifier.padding(top = 4.dp)
                 )
             }
+            if (row.canRemind && (pro || row.earlier.isNotEmpty())) {
+                val last = row.earlier.firstOrNull()
+                TextButton(onClick = onHistory, modifier = Modifier.padding(horizontal = 8.dp)) {
+                    Text(when {
+                        !pro -> "Compare earlier bills with Pro"
+                        last == null -> if (watching) "Watching · Manage" else "Watch this biller"
+                        else -> {
+                            val delta = row.amountPaise - last.paise
+                            val change = when {
+                                delta == 0L -> "Same amount"
+                                delta > 0 -> formatInrPaise(delta) + " higher"
+                                else -> formatInrPaise(-delta) + " lower"
+                            }
+                            change + " than last notice · History"
+                        }
+                    })
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -306,7 +394,7 @@ private fun UpcomingRowCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Remind me",
+                    text = if (row.remindOn) "Reminder · " + editableDate(row.dueDate.minusDays(row.daysEarly.toLong())) else "Remind me",
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f)
@@ -338,7 +426,7 @@ private fun UpcomingRowCard(
             }
             Row(modifier = Modifier.fillMaxWidth()) {
                 TextButton(onClick = onIgnore, modifier = Modifier.heightIn(min = 48.dp)) {
-                    Text("Not recurring")
+                    Text("Ignore biller")
                 }
                 TextButton(onClick = onReport, modifier = Modifier.heightIn(min = 48.dp)) {
                     Text("Report a problem")
