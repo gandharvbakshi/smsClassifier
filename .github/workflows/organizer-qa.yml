@@ -20,12 +20,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Prepare an isolated build with no production credentials
         run: |
           sed -i '/^org.gradle.java.home=/d' gradle.properties
           cp scripts/qa/offline-fixture.json app/src/debug/google-services.json
-          sdkmanager 'platforms;android-36.1' 'platform-tools'
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36.1' 'platform-tools'
           bash gradlew -I scripts/qa/isolated.gradle :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --max-workers=3
       - name: Enable emulator acceleration
         run: |
