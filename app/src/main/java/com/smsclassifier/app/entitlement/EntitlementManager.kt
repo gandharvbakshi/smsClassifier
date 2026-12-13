@@ -6,9 +6,12 @@ import com.google.firebase.crashlytics.FirebaseCrashlytics
 import com.smsclassifier.app.BuildConfig
 import com.smsclassifier.app.analytics.MonetizationTelemetryPolicy
 import com.smsclassifier.app.analytics.Telemetry
+import com.smsclassifier.app.billing.PlayBillingRepository.Companion.SKU_PRO_YEARLY
 import com.smsclassifier.app.data.MessageEntity
 import com.smsclassifier.app.data.SettingsRepository
 import com.smsclassifier.app.util.AppLog
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 enum class EntitlementState {
     FREE,
@@ -22,6 +25,8 @@ class EntitlementManager(private val context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val settingsRepository = SettingsRepository(context)
     private val syncClient = EntitlementSyncClient()
+    private val purchaseLock = Mutex()
+    @Volatile private var purchaseRevision = 0L
 
     fun isPro(now: Long = System.currentTimeMillis()): Boolean {
         if (isPaidProAt(now)) return true
@@ -95,10 +100,14 @@ class EntitlementManager(private val context: Context) {
     }
 
     suspend fun refreshFromServer(): Boolean {
+        val before = purchaseRevision
         val result = syncClient.fetch(settingsRepository.installId, firebaseUid())
         val state = result.getOrElse { return false }
         if (!state.ok) return false
-        applyServerState(state)
+        // A startup fetch can complete after Play has already restored or revoked Pro.
+        purchaseLock.withLock {
+            if (before == purchaseRevision) applyServerState(state)
+        }
         return true
     }
 
@@ -210,6 +219,26 @@ class EntitlementManager(private val context: Context) {
         sku: String,
         packageName: String = BuildConfig.APPLICATION_ID,
         productType: String? = null
+    ): PurchaseGrantResult = purchaseLock.withLock {
+        verifyLocked(purchaseToken, sku, packageName, productType, allowProvisional = true)
+    }
+
+    suspend fun recheckMissingSubscription() = purchaseLock.withLock {
+        val token = prefs.getString(KEY_PURCHASE_TOKEN, null) ?: return@withLock
+        val sku = prefs.getString(KEY_PURCHASE_SKU, null)
+        if (PurchaseVerificationPolicy.shouldRecheck(isPaidPro(), sku, token)) {
+            // Never extend a missing purchase on outage or emit a new sale.
+            verifyLocked(token, SKU_PRO_YEARLY, BuildConfig.APPLICATION_ID, PRODUCT_TYPE_SUBS,
+                allowProvisional = false)
+        }
+    }
+
+    private suspend fun verifyLocked(
+        purchaseToken: String,
+        sku: String,
+        packageName: String,
+        productType: String?,
+        allowProvisional: Boolean,
     ): PurchaseGrantResult {
         val fingerprint = MonetizationTelemetryPolicy.sha256Fingerprint(purchaseToken)
         val result = syncClient.verifyPurchase(
@@ -221,14 +250,24 @@ class EntitlementManager(private val context: Context) {
             productType = productType
         )
         val state = result.getOrNull()
-        if (state?.ok == true && state.proActive) {
+        val decision = PurchaseVerificationPolicy.decide(
+            state, sku, purchaseToken, prefs.getString(KEY_PURCHASE_SKU, null),
+            prefs.getString(KEY_PURCHASE_TOKEN, null)
+        )
+        if (state != null && decision == PurchaseDecision.VERIFIED) {
             applyServerPurchaseState(state, purchaseToken, sku)
+            purchaseRevision++
             return PurchaseGrantResult(
                 granted = true,
                 backendVerified = true,
                 provisional = false,
                 tokenFingerprint = fingerprint
             )
+        }
+        if (state != null && decision == PurchaseDecision.INACTIVE) {
+            // Retain any other entitlement and the trial returned by the server.
+            applyServerPurchaseState(state, null, null)
+            purchaseRevision++
         }
         if (state?.validationStatus == "invalid") {
             AppLog.w(TAG, "Play purchase rejected by backend for sku=$sku")
@@ -246,7 +285,7 @@ class EntitlementManager(private val context: Context) {
             result.exceptionOrNull() != null -> "network-error"
             else -> null
         }
-        if (fallbackReason != null) {
+        if (fallbackReason != null && allowProvisional && !isPaidPro()) {
             AppLog.w(TAG, "Play purchase verification unavailable ($fallbackReason): ${result.exceptionOrNull()?.message}")
             val provisionalExpiry = if (productType == PRODUCT_TYPE_SUBS) {
                 System.currentTimeMillis() + PROVISIONAL_SUBSCRIPTION_MS
@@ -254,6 +293,7 @@ class EntitlementManager(private val context: Context) {
                 null
             }
             markPurchasedFromPlay(purchaseToken, sku, provisionalExpiry)
+            purchaseRevision++
             return PurchaseGrantResult(
                 granted = true,
                 backendVerified = false,
@@ -506,8 +546,8 @@ class EntitlementManager(private val context: Context) {
 
     private fun applyServerPurchaseState(
         state: PurchaseVerifyResponse,
-        purchaseToken: String,
-        sku: String
+        purchaseToken: String?,
+        sku: String?
     ) {
         val editor = prefs.edit()
             .putBoolean(KEY_PRO, state.proActive)

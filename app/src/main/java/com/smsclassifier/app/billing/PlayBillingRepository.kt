@@ -211,6 +211,13 @@ class PlayBillingRepository(private val context: Context) {
                 AppLog.w(TAG, "Restore $productType failed code=${result.responseCode} msg=${result.debugMessage}")
                 return@queryPurchasesAsync
             }
+            // Play may omit a suspended or expired subscription. An empty result
+            // alone never revokes access. Ask the server about our last paid token.
+            if (productType == BillingClient.ProductType.SUBS &&
+                purchases.none { SKU_PRO_YEARLY in it.products }
+            ) {
+                billingScope.launch { AppContainer.entitlementManager.recheckMissingSubscription() }
+            }
             purchases.forEach { handlePurchase(it, fromUserFlow = false) }
         }
     }

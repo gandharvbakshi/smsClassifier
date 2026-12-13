@@ -26,7 +26,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pickle
 from dotenv import load_dotenv
@@ -1209,6 +1209,10 @@ def _local_entitlement_path(blob_name: str) -> Path:
 
 
 def _read_entitlement_blob(blob_name: str) -> Optional[Dict[str, Any]]:
+    return _read_entitlement_version(blob_name)[0]
+
+
+def _read_entitlement_version(blob_name: str) -> Tuple[Optional[Dict[str, Any]], Optional[int]]:
     client = _gcs_client()
     if os.getenv("K_SERVICE") and (client is None or not FEEDBACK_GCS_BUCKET):
         raise HTTPException(503, "Entitlement storage unavailable")
@@ -1217,9 +1221,10 @@ def _read_entitlement_blob(blob_name: str) -> Optional[Dict[str, Any]]:
             bucket = client.bucket(FEEDBACK_GCS_BUCKET)
             blob = bucket.blob(blob_name)
             # A direct download avoids a second round trip for every entitlement.
-            return json.loads(blob.download_as_text(
+            record = json.loads(blob.download_as_text(
                 encoding="utf-8", timeout=_entitlement_io_timeout(), retry=None,
             ))
+            return record, blob.generation
         except Exception as exc:  # noqa: BLE001
             from google.api_core.exceptions import NotFound
 
@@ -1228,14 +1233,14 @@ def _read_entitlement_blob(blob_name: str) -> Optional[Dict[str, Any]]:
                 if os.getenv("K_SERVICE"):
                     raise HTTPException(503, "Entitlement storage unavailable") from None
             if os.getenv("K_SERVICE"):
-                return None
+                return None, None
     path = _local_entitlement_path(blob_name)
     if path.exists():
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(path.read_text(encoding="utf-8")), None
         except Exception as exc:  # noqa: BLE001
             logger.warning("Local entitlement read failed for %s: %s", path, exc)
-    return None
+    return None, None
 
 
 def _trial_duration_ms_from_record(row: Dict[str, Any], started: int) -> int:
@@ -1257,12 +1262,13 @@ def _trial_duration_days(duration_ms: int) -> int:
 
 
 def _load_entitlement(install_id: str, firebase_uid: Optional[str]) -> Dict[str, Any]:
-    records = [
-        row
-        for name in _entitlement_blob_names(install_id, firebase_uid)
-        for row in [_read_entitlement_blob(name)]
-        if row
-    ]
+    records = [_read_entitlement_blob(name) for name in _entitlement_blob_names(install_id, firebase_uid)]
+    return _merge_entitlements(install_id, firebase_uid, [row for row in records if row])
+
+
+def _merge_entitlements(
+    install_id: str, firebase_uid: Optional[str], records: List[Dict[str, Any]],
+) -> Dict[str, Any]:
     now = int(time.time() * 1000)
     merged: Dict[str, Any] = {
         "installId": install_id,
@@ -1293,25 +1299,37 @@ def _load_entitlement(install_id: str, firebase_uid: Optional[str]) -> Dict[str,
                 merged["trialDurationMs"] = duration_ms
                 merged["trialDurationDays"] = int(row.get("trialDurationDays") or _trial_duration_days(duration_ms))
                 merged["trialPolicyVersion"] = row.get("trialPolicyVersion") or TRIAL_POLICY_VERSION
+        gift_expiry = row.get("giftExpiresAt")
+        if isinstance(gift_expiry, int) and gift_expiry > merged.get("giftExpiresAt", 0):
+            for key in ("giftExpiresAt", "giftGrantedAt", "giftDurationDays", "grantSource", "grantReason"):
+                if key in row:
+                    merged[key] = row[key]
         row_expires = row.get("proExpiresAt")
         row_active = bool(row.get("proActive")) and (
             not isinstance(row_expires, int) or now < row_expires
         )
-        merged["proActive"] = bool(merged["proActive"] or row_active)
-        if isinstance(row_expires, int):
-            current_expires = merged.get("proExpiresAt")
-            merged["proExpiresAt"] = max(current_expires, row_expires) if isinstance(current_expires, int) else row_expires
-        for key in ("purchaseProductId", "purchaseProductType", "purchaseTokenHash", "lastValidationStatus"):
-            if row.get(key):
+        # Never pair one alias's token with the other alias's later or lifetime grant.
+        current_expires = merged.get("proExpiresAt")
+        if merged["proActive"] and (
+            not row_active or current_expires is None
+            or (isinstance(row_expires, int) and row_expires <= current_expires)
+        ):
+            continue
+        merged["proActive"] = row_active
+        for key in ("proExpiresAt", "purchaseProductId", "purchaseProductType",
+                    "purchaseTokenHash", "lastValidationStatus", "purchasePolicyVersion"):
+            if key in row:
                 merged[key] = row[key]
-        if row.get("purchasePolicyVersion"):
-            merged["purchasePolicyVersion"] = row["purchasePolicyVersion"]
+            else:
+                merged.pop(key, None)
     return merged
 
 
-def _write_entitlement(record: Dict[str, Any]) -> None:
+def _write_entitlement(
+    record: Dict[str, Any], *, only_blob: Optional[str] = None, generation: Optional[int] = None,
+) -> None:
     line = json.dumps(record, ensure_ascii=False)
-    blob_names = _entitlement_blob_names(
+    blob_names = [only_blob] if only_blob else _entitlement_blob_names(
         str(record.get("installId") or ""),
         record.get("firebaseUid"),
     )
@@ -1319,16 +1337,23 @@ def _write_entitlement(record: Dict[str, Any]) -> None:
     for blob_name in blob_names:
         wrote_gcs = False
         if client is not None and FEEDBACK_GCS_BUCKET:
+            # An old revocation must not overwrite a new purchase or gift that
+            # arrived after we inspected this alias, even on another instance.
+            if only_blob and generation is None:
+                raise HTTPException(503, "Entitlement version unavailable")
             try:
                 client.bucket(FEEDBACK_GCS_BUCKET).blob(blob_name).upload_from_string(
                     line,
                     content_type="application/json",
+                    if_generation_match=generation,
                     timeout=_entitlement_io_timeout(),
                     retry=None,
                 )
                 wrote_gcs = True
             except Exception as exc:  # noqa: BLE001
                 logger.warning("GCS entitlement write failed: %s", type(exc).__name__)
+                if only_blob:
+                    raise HTTPException(503, "Entitlement update failed") from None
         if not wrote_gcs:
             if os.getenv("K_SERVICE"):
                 raise HTTPException(503, "Entitlement storage unavailable")
@@ -1721,6 +1746,18 @@ def _validate_subscription_purchase(req: PurchaseVerifyRequest) -> PlayValidatio
         if not matching_items:
             logger.info("Play subscription token does not include productId=%s", req.productId)
             return PlayValidationResult(status="invalid", valid=False, product_type="subs")
+        state = result.get("subscriptionState")
+        if state in {
+            "SUBSCRIPTION_STATE_EXPIRED", "SUBSCRIPTION_STATE_ON_HOLD",
+            "SUBSCRIPTION_STATE_PAUSED", "SUBSCRIPTION_STATE_PENDING_PURCHASE_CANCELED",
+        }:
+            # A successful lookup can report loss of access before the old paid end.
+            return PlayValidationResult(status="verified", valid=False, product_type="subs")
+        if state not in {
+            "SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD",
+            "SUBSCRIPTION_STATE_CANCELED",  # Renewal stopped, paid time remains.
+        }:
+            return PlayValidationResult(status="invalid", valid=False, product_type="subs")
         expires_at = max(
             (
                 parsed
@@ -1790,23 +1827,57 @@ def verify_purchase(request: PurchaseVerifyRequest) -> Dict[str, Any]:
         }, severity="WARNING" if status in {"error", "unavailable"} else "INFO")
 
 
+def _end_matching_subscription(request: PurchaseVerifyRequest, token_hash: str) -> Dict[str, Any]:
+    # An install and a signed-in user may have different purchases. Only update
+    # aliases that actually contain this subscription, never a merged snapshot.
+    now = int(time.time() * 1000)
+    records = []
+    for name in _entitlement_blob_names(request.installId, request.firebaseUid):
+        row, generation = _read_entitlement_version(name)
+        if not row:
+            continue
+        records.append(row)
+        if (row.get("purchaseProductId") != PRO_YEARLY_PRODUCT_ID
+                or row.get("purchaseTokenHash") != token_hash):
+            continue
+        gift_end = row.get("giftExpiresAt")
+        has_gift = isinstance(gift_end, int) and gift_end > now
+        row.update(proActive=has_gift, proExpiresAt=gift_end if has_gift else None,
+                   lastValidationStatus="invalid", updatedAt=now)
+        for key in ("purchaseProductId", "purchaseProductType", "purchaseTokenHash"):
+            row.pop(key, None)
+        _write_entitlement(row, only_blob=name, generation=generation)
+    return _merge_entitlements(request.installId, request.firebaseUid, records)
+
+
 def _verify_purchase(request: PurchaseVerifyRequest) -> Dict[str, Any]:
     validation = _validate_play_purchase(request)
+    token_hash = hashlib.sha256(request.purchaseToken.encode("utf-8")).hexdigest()
+    # Only a successful, product-matched Play lookup can terminate paid time.
+    # A bad request, missing item, malformed expiry or outage is not revocation.
+    if validation.product_type == "subs" and validation.status == "verified" and validation.valid is False:
+        record = _end_matching_subscription(request, token_hash)
+        response = _entitlement_response(record, status="subscription_inactive")
+        response["validationStatus"] = "invalid"
+        return response
     record = _load_entitlement(request.installId, request.firebaseUid)
     if validation.valid is False:
         response = _entitlement_response(record)
         response["validationStatus"] = "invalid"
         return response
     if validation.valid is True:
+        if validation.product_type == "subs" and record["proActive"] and record.get("proExpiresAt") is None:
+            # Restoring an annual plan must never replace a lifetime purchase.
+            return {**_entitlement_response(record), "validationStatus": validation.status}
         now = int(time.time() * 1000)
         record["proActive"] = True
         record["purchaseProductId"] = request.productId
         record["purchaseProductType"] = validation.product_type
         record["purchasePolicyVersion"] = PURCHASE_POLICY_VERSION
-        record["purchaseTokenHash"] = hashlib.sha256(request.purchaseToken.encode("utf-8")).hexdigest()
+        record["purchaseTokenHash"] = token_hash
         record["lastValidationStatus"] = validation.status
         if validation.expires_at_ms is not None:
-            record["proExpiresAt"] = validation.expires_at_ms
+            record["proExpiresAt"] = max(validation.expires_at_ms, record.get("giftExpiresAt", 0))
         else:
             record.pop("proExpiresAt", None)
         record["updatedAt"] = now

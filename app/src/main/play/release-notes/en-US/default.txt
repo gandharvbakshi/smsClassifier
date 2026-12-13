@@ -1,5 +1,3 @@
-v1.3.0 - A clearer inbox and earlier scam warnings
-- Find personal messages, transactions and promotions in folders. Pin chats and star messages.
-- Check suspicious texts with on-device warnings and practical next steps.
-- Review supported bills and pre-debit notices in Upcoming. Due-date reminders are free.
-- Pro adds bill comparisons, a watchlist and earlier reminders alongside cloud checks.
+v1.3.1 - More reliable Pro restoration
+- SMS Classifier rechecks your yearly Pro subscription when Google Play temporarily leaves it out of your purchases.
+- Fixed a startup issue that could overwrite a restored purchase.
