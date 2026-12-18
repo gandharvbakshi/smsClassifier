@@ -1,27 +1,31 @@
-SMS Classifier is a default SMS app for Android. Find a login code, look up an old payment message or check a suspicious request before you reply.
+SMS Classifier is a default SMS app for Android. Keep personal conversations separate from promotions, find a recent OTP and see why a text looks suspicious.
 
-A clearer inbox
+Set SMS Classifier as your default SMS app to send and receive texts. Your existing SMS stay on your phone. RCS chats don’t transfer and MMS support is limited. You can switch back in Android’s Default apps settings.
 
-• Keep personal messages, transactions and promotions in separate folders. All messages are still searchable.
+Your everyday inbox
+
+• Find messages in Personal, Transactions and Promotions, or search across your inbox.
 • Filter unread texts, pin a conversation or star a message you’ll need later.
-• Copy a recent OTP from the inbox when there’s no warning. For a suspicious message, review the warning first.
+• Copy a recent one-time password (OTP) from the inbox when no risk warning is shown. If a message is flagged, review it first.
 
 Check a request before you act
 
-Local checks look for common scam patterns, including urgent requests to update KYC or share a code. Open Protection to review flagged texts, see why a message looks risky and find reporting options in India. A warning can be wrong. An unflagged message can still be a scam. Verify requests through an official app or a number you know.
+A caller asks you to read out a code to get a refund. The text says it’s for a bank login. Even a genuine OTP can be part of a scam. Never share a login or payment code with someone who calls or messages you.
 
-Remember bills and upcoming debits
+Local checks look for common scam patterns, including urgent requests to update KYC or share a code. Open Protection to review flagged messages, see the reason for a warning and find reporting options in India. Warnings can be wrong and the app can miss scams. Verify requests through an official app or a number you know.
 
-Upcoming looks for supported bill and pre-debit notices with a clear amount and date. Check the original SMS, correct a date or amount, mark a bill paid or turn on a due-date reminder. Notifications must be enabled. Android can delay reminders. The app cannot make payments, cancel mandates or see bills that never arrive by SMS.
+How your messages are handled
 
-One optional Pro subscription
+Free sorting and basic warnings run on your phone. During a trial or Pro subscription, cloud checks can send SMS text and sender information to our server over HTTPS. Optional feedback sharing is off by default and uses redacted reports. Manage diagnostics in Settings.
 
-In India, Pro costs ₹199 a year and renews annually unless cancelled in Google Play. Compare earlier notices from the same sender, watch billers and set reminders one or three days early. Pro also adds cloud checks for suspicious messages and links. Eligible users can start a 14-day trial without a payment method. The trial ends automatically. Subscribing is a separate choice.
+Bill reminders from SMS
 
-Your messages and your choices
+Upcoming looks for supported bills and pre-debit notices with a clear amount and date. Check the original SMS, correct the amount or date, mark a bill paid or set a free due-date reminder. Notifications must be enabled. Android can delay reminders. The app can’t make payments, cancel mandates or see bills that never arrive by SMS.
 
-Set SMS Classifier as your default SMS app for full texting features. Your existing SMS stay on your phone. RCS chats do not transfer and MMS support is limited. You can switch back in Android’s Default apps settings.
+Optional Pro subscription
 
-Free sorting and basic warnings run on your phone. During a trial or Pro subscription, cloud analysis can send message text and sender information to our server over HTTPS. Optional feedback sharing is off by default and uses redacted reports. Manage diagnostics in Settings.
+Pro adds cloud checks for suspicious messages and links. You can also compare earlier notices from the same sender, watch billers and set reminders one or three days early.
 
-You can save an encrypted file of supported texts. Restoring creates a private, read-only archive inside the app. It does not replace messages in the phone’s inbox.
+Eligible users can try Pro in the app for 14 days without a payment method. The trial ends automatically. A paid subscription is a separate choice. In India, Pro costs ₹199 a year and renews annually unless cancelled in Google Play.
+
+You can export supported texts to an encrypted file. Restoring creates a private, read-only archive in the app. It doesn’t replace messages in your phone’s inbox.
