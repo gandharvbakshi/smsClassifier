@@ -557,7 +557,7 @@ class MainActivity : ComponentActivity() {
                                             throw e
                                         } catch (_: Exception) {
                                             android.widget.Toast.makeText(applicationContext,
-                                                "Couldn't save this report. Please retry.", android.widget.Toast.LENGTH_LONG).show()
+                                                "Couldn’t save this report. Please retry.", android.widget.Toast.LENGTH_LONG).show()
                                         }
                                     }
                                 }

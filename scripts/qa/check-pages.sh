@@ -12,7 +12,9 @@ timeout 90 bash -c 'until [[ "$(adb shell getprop sys.boot_completed | tr -d "\r
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell pm grant "$app" android.permission.POST_NOTIFICATIONS
-timeout 90 adb shell am wait-for-broadcast-idle
+# All images are Android 14 or newer. Wait for installation broadcasts already
+# queued, without requiring background services to stop publishing new ones.
+timeout 90 adb shell am wait-for-broadcast-barrier
 
 diagnostics() {
   # Only ever run on a fresh emulator with synthetic fixtures.
