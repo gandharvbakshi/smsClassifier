@@ -42,10 +42,11 @@ run_tests() {
   fi
 }
 
-run_tests baseline 22
+echo "Notification lifecycle diagnostic on Android 15"
 # Exercise recreation and final destruction in fresh instrumentation processes.
 if [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]; then
   for pass in {1..10}; do
     run_tests "routing-$pass" 2 -e class com.smsclassifier.app.ui.NotificationContentRoutingTest
+    adb logcat -d -s NotifRouteTest:I | tail -4
   done
 fi

@@ -191,6 +191,16 @@ class MainActivity : ComponentActivity() {
                     } else {
                         Box(modifier = Modifier.fillMaxSize()) {
                             val navController = rememberNavController()
+                            fun traceStack(stage: String) {
+                                val entries = navController.currentBackStack.value.joinToString(" ") {
+                                    "${it.destination.route}#${it.id.take(6)}=${it.lifecycle.currentState}/${it.maxLifecycle}"
+                                }
+                                android.util.Log.i("NotifRouteTest", "${System.identityHashCode(this@MainActivity)} $stage host=${this@MainActivity.lifecycle.currentState} finishing=$isFinishing pending=${navigationIntent?.action != null} $entries")
+                            }
+                            LaunchedEffect(navController) {
+                                navController.addOnDestinationChangedListener { _,_,_ -> traceStack("destination") }
+                                this@MainActivity.lifecycle.addObserver(androidx.lifecycle.LifecycleEventObserver { _,event -> traceStack("activity $event") })
+                            }
                             val backStackEntry by navController.currentBackStackEntryAsState()
                             val currentRoute = backStackEntry?.destination?.route
                             val isDefaultSmsApp by defaultSmsAppState
@@ -283,7 +293,9 @@ class MainActivity : ComponentActivity() {
                         }
                         val id = incomingIntent.getLongExtra(NotificationHelper.EXTRA_REPLY_MESSAGE_ID, -1L)
                         if (id <= 0L) return@LaunchedEffect
+                        traceStack("start lookup")
                         val message = database.messageDao().getById(id)
+                        traceStack("lookup returned")
                         incomingIntent.removeExtra(NotificationHelper.EXTRA_REPLY_MESSAGE_ID)
                         if (message == null) return@LaunchedEffect
 
@@ -308,7 +320,9 @@ class MainActivity : ComponentActivity() {
                         val id = incomingIntent.getLongExtra(NotificationHelper.EXTRA_OPEN_MESSAGE_ID, -1L)
                         if (id <= 0L) return@LaunchedEffect
                         // Resolve on tap, rather than capturing pre-classification risk in the notification.
+                        traceStack("start lookup")
                         val message = database.messageDao().getById(id)
+                        traceStack("lookup returned")
                         incomingIntent.removeExtra(NotificationHelper.EXTRA_OPEN_MESSAGE_ID)
                         if (message == null) return@LaunchedEffect
                         if (NotificationNavigationPolicy.opensConversation(message)) {
