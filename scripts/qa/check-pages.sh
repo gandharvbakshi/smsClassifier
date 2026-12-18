@@ -11,7 +11,12 @@ adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
 adb shell pm grant "$app" android.permission.POST_NOTIFICATIONS
 run_tests() {
   adb shell am instrument -w -r -e expectedPageSize "$size" "$@" "$app.test/androidx.test.runner.AndroidJUnitRunner" | tee results.txt
-  grep -Eq 'OK \([1-9][0-9]* tests?\)' results.txt
+  if ! grep -Eq 'OK \([1-9][0-9]* tests?\)' results.txt; then
+    adb logcat -b crash -d -t 80 | grep -E "FATAL|Abort message|Fatal signal|\.so|Caused by|Exception|UnsatisfiedLinkError" | tail -45 || true
+    return 1
+  fi
 }
-run_tests -e class com.smsclassifier.app.classification.NativePageSizeTest
-run_tests -e notClass com.smsclassifier.app.classification.NativePageSizeTest
+result=0
+run_tests -e class com.smsclassifier.app.classification.NativePageSizeTest || result=1
+run_tests -e notClass com.smsclassifier.app.classification.NativePageSizeTest || result=1
+exit "$result"
