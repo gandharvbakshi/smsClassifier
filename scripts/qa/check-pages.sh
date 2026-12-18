@@ -4,6 +4,7 @@ set -euo pipefail
 test "$(adb shell getprop ro.kernel.qemu | tr -d '\r')" = 1
 size="$(adb shell getconf PAGE_SIZE | tr -d '\r')"
 echo "Android memory page size $size"
+adb shell cat /proc/meminfo | grep -E "^(MemTotal|MemAvailable):"
 test "$size" = "${1:?expected page size}"
 app=com.smsclassifier.app.activationqa
 # Require an unlocked, fully booted emulator before installing either APK.
@@ -16,7 +17,7 @@ timeout 90 adb shell am wait-for-broadcast-idle
 diagnostics() {
   # Only ever run on a fresh emulator with synthetic fixtures.
   adb shell dumpsys activity exit-info "$app" || true
-  adb logcat -b crash -d -t 100 || true
+  adb logcat -b crash -d | head -100 || true
   adb logcat -b system -b main -b events -d | grep -Ei "kill.*smsclassifier|am_crash|am_anr|am_proc_died.*smsclassifier|lowmemorykiller|fatal signal|instrumentation failed|AndroidRuntime.*Exception" | tail -40 || true
 }
 run_tests() {
