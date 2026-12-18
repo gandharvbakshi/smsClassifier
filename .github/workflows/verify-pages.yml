@@ -1,0 +1,55 @@
+name: Android page size verification
+on:
+  push:
+    branches: ['fix/sms-16k-61']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: 34
+            target: default
+            bytes: 4096
+          - api: 35
+            target: google_apis
+            bytes: 4096
+          - api: 35
+            target: google_apis_ps16k
+            bytes: 16384
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the offline app with synthetic fixtures
+        run: |
+          sed -i '/^org.gradle.java.home=/d' gradle.properties
+          cp scripts/qa/offline-fixture.json app/src/debug/google-services.json
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36.1' 'platform-tools'
+          python3 scripts/check_intent_label_contract.py --skip-pickle
+          python3 scripts/check_play_release_notes_version.py
+          python3 scripts/test_check_intent_label_contract.py
+          bash gradlew --no-daemon -I scripts/qa/isolated.gradle :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --max-workers=3
+          python3 scripts/check_android_page_sizes.py --reject-onnx --self-test app/build/outputs/apk/debug/app-debug.apk
+      - name: Enable emulator acceleration on this disposable runner
+        run: |
+          sudo chown "$USER" /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          profile: pixel_6
+          # The default 2560 MB guest killed test and system services on the 16 KB image.
+          ram-size: 6144M
+          disable-animations: true
+          script: bash scripts/qa/check-pages.sh ${{ matrix.bytes }}
