@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performClick
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -128,6 +129,56 @@ class NotificationContentRoutingTest {
             }
         } finally {
             runBlocking { listOf(phone, otp, flagged).forEach { dao.delete(it.id) } }
+        }
+    }
+
+    @Test fun pausedTapRechecksRiskOnResumeAndPreservesTheCurrentScreenUntilThen() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val dao = AppDatabase.getDatabase(context).messageDao()
+        val original = MessageEntity(
+            id = 940_221L, threadId = 940_221L, sender = "+14155550943",
+            body = "Synthetic conversation before pause", ts = 1L
+        )
+        val incoming = original.copy(
+            id = 940_222L, threadId = 940_222L, sender = "+14155550944",
+            body = "Synthetic message classified while paused"
+        )
+        runBlocking {
+            AppContainer.consentManager.markOnboardingConsentSeen()
+            dao.insert(original)
+            dao.insert(incoming)
+        }
+        val launch = NotificationHelper.messageContentIntent(context, original.id)
+        try {
+            ActivityScenario.launch<MainActivity>(launch).use { scenario ->
+                waitForText(original.body)
+                scenario.moveToState(Lifecycle.State.STARTED)
+                scenario.onActivity { activity ->
+                    instrumentation.callActivityOnNewIntent(
+                        activity,
+                        NotificationHelper.messageContentIntent(context, incoming.id)
+                    )
+                    // Preserve ActivityScenario's launch identity for lifecycle tracking.
+                    activity.intent = Intent(launch)
+                }
+                rule.waitForIdle()
+                rule.onNodeWithText(original.body).assertIsDisplayed()
+                rule.onNodeWithText(incoming.body).assertDoesNotExist()
+                runBlocking { dao.update(incoming.copy(isPhishing = true, phishScore = 0.9f)) }
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                waitForText(incoming.body)
+                rule.onNodeWithTag("detail-scroll").assertExists()
+                rule.onNodeWithTag("detail-reply").assertExists()
+                scenario.recreate()
+                waitForText(incoming.body)
+                rule.onNodeWithTag("detail-scroll").assertExists()
+            }
+        } finally {
+            runBlocking {
+                dao.delete(original.id)
+                dao.delete(incoming.id)
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 name: Android page size verification
 on:
   push:
-    branches: ['fix/sms-16k-61']
+    branches: ['fix/sms-16k-61', 'fix/notification-lifecycle-61']
   workflow_dispatch:
 permissions:
   contents: read

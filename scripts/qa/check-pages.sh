@@ -44,10 +44,10 @@ run_tests() {
 
 classifier=com.smsclassifier.app.classification.NativePageSizeTest
 run_tests classifier 2 -e class "$classifier"
-run_tests remaining 22 -e notClass "$classifier"
+run_tests remaining 23 -e notClass "$classifier"
 # Exercise recreation and final destruction in fresh instrumentation processes.
 if [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]; then
-  for pass in 1 2 3; do
-    run_tests "routing-$pass" 2 -e class com.smsclassifier.app.ui.NotificationContentRoutingTest
+  for pass in {1..6}; do
+    run_tests "routing-$pass" 3 -e class com.smsclassifier.app.ui.NotificationContentRoutingTest
   done
 fi

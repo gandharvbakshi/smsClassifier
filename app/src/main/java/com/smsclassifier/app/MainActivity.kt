@@ -37,6 +37,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,7 +53,9 @@ import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.NavController
@@ -105,13 +108,70 @@ import com.smsclassifier.app.util.ReplyPolicy
 import com.smsclassifier.app.util.ThreadUtils
 import com.smsclassifier.app.util.CrashlyticsBootstrap
 import com.smsclassifier.app.work.SmsImportWorker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 class MainActivity : ComponentActivity() {
     private lateinit var database: AppDatabase
     private val defaultSmsAppState = mutableStateOf(false)
     private var navigationIntent by mutableStateOf<Intent?>(null)
+
+    // Reference identity distinguishes repeated deliveries of the same message.
+    private class NotificationTap(
+        val messageId: Long,
+        val reply: Boolean
+    )
+
+    private val pendingTaps = mutableStateListOf<NotificationTap>()
+
+    private fun acceptNavigationIntent(
+        incoming: Intent,
+        restored: Bundle? = null
+    ) {
+        handleIntent(incoming)
+
+        val reply = incoming.action == NotificationHelper.ACTION_REPLY
+        val notification = reply ||
+            incoming.action == NotificationHelper.ACTION_OPEN_MESSAGE
+
+        // Keep legacy intent routing separate from notification routing.
+        navigationIntent = if (notification) null else incoming
+
+        val saved = restored?.getLongArray(PENDING_NOTIFICATION_TAPS)
+        if (saved != null) {
+            // An empty restored queue also means "already consumed".
+            saved.forEach { value ->
+                pendingTaps.add(NotificationTap(kotlin.math.abs(value), value < 0L))
+            }
+            return
+        }
+
+        if (!notification) return
+
+        val key = if (reply) NotificationHelper.EXTRA_REPLY_MESSAGE_ID
+            else NotificationHelper.EXTRA_OPEN_MESSAGE_ID
+
+        val id = incoming.getLongExtra(key, -1L)
+        if (id > 0L) {
+            pendingTaps.add(NotificationTap(id, reply))
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+
+        // Negative IDs encode explicit reply actions. Message IDs are positive.
+        outState.putLongArray(
+            PENDING_NOTIFICATION_TAPS,
+            LongArray(pendingTaps.size) { index ->
+                val tap = pendingTaps[index]
+                if (tap.reply) -tap.messageId else tap.messageId
+            }
+        )
+    }
     private val replyDrafts by viewModels<ReplyDraftsViewModel>()
     
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -119,8 +179,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         
         database = AppDatabase.getDatabase(this)
-        handleIntent(intent)
-        navigationIntent = intent
+        acceptNavigationIntent(intent, savedInstanceState)
         defaultSmsAppState.value = isDefaultSmsAppNow()
 
         // Ensure notification channel is created
@@ -273,53 +332,56 @@ class MainActivity : ComponentActivity() {
                     val shouldOpenDetail = incomingIntent?.getBooleanExtra("openDetail", false) == true
                     // NavHost installs its graph after the first composition. Keep the
                     // pending intent until a real destination exists and onboarding ends.
-                    // Key effects on this boolean, not the entry that navigation changes.
+                    // A pending delivery survives graph installation, onboarding and
+                    // lifecycle cancellation. Retry against the current resumed entry.
                     val navigationReady = backStackEntry != null && !needsConsent &&
                         currentRoute != "consent_onboarding"
 
-                    LaunchedEffect(incomingIntent, navigationReady) {
-                        if (!navigationReady || incomingIntent?.action != NotificationHelper.ACTION_REPLY) {
+                    val sourceEntry = backStackEntry
+                    val pendingTap = pendingTaps.firstOrNull()
+
+                    LaunchedEffect(
+                        navController,
+                        navigationReady,
+                        sourceEntry,
+                        pendingTap
+                    ) {
+                        if (!navigationReady || sourceEntry == null || pendingTap == null) {
                             return@LaunchedEffect
                         }
-                        val id = incomingIntent.getLongExtra(NotificationHelper.EXTRA_REPLY_MESSAGE_ID, -1L)
-                        if (id <= 0L) return@LaunchedEffect
-                        val message = database.messageDao().getById(id)
-                        incomingIntent.removeExtra(NotificationHelper.EXTRA_REPLY_MESSAGE_ID)
-                        if (message == null) return@LaunchedEffect
 
-                        when (val route = ReplyPolicy.route(message)) {
-                            ReplyPolicy.Route.COMPOSER -> navController.openReplyThread(message)
-                            ReplyPolicy.Route.CONFIRM, null -> {
-                                val current = navController.currentBackStackEntry
-                                if (current?.destination?.route != DETAIL_ROUTE || current.arguments?.getLong("messageId") != id) {
-                                    navController.navigate("detail/$id")
-                                }
-                                if (route == ReplyPolicy.Route.CONFIRM) {
-                                    navController.currentBackStackEntry?.savedStateHandle?.set(REPLY_WARNING, true)
+                        this@MainActivity.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                            sourceEntry.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                                val message = database.messageDao()
+                                    .getById(pendingTap.messageId)
+
+                                // Commit on Main, outside the lifecycle observer's immediate
+                                // resume callback. Revalidate after every suspension.
+                                withContext(Dispatchers.Main) {
+                                    ensureActive()
+
+                                    if (isFinishing || isDestroyed ||
+                                        this@MainActivity.lifecycle.currentState !=
+                                            Lifecycle.State.RESUMED ||
+                                        sourceEntry.lifecycle.currentState !=
+                                            Lifecycle.State.RESUMED ||
+                                        navController.currentBackStackEntry !== sourceEntry ||
+                                        sourceEntry.destination.route == "consent_onboarding" ||
+                                        needsConsent ||
+                                        pendingTaps.firstOrNull() !== pendingTap
+                                    ) {
+                                        return@withContext
+                                    }
+
+                                    // No suspension between dispatch and acknowledgement.
+                                    if (message != null) {
+                                        navController.dispatchNotification(pendingTap, message)
+                                    }
+
+                                    pendingTaps.removeAt(0)
                                 }
                             }
                         }
-                    }
-
-                    LaunchedEffect(incomingIntent, navigationReady) {
-                        if (!navigationReady || incomingIntent?.action != NotificationHelper.ACTION_OPEN_MESSAGE) {
-                            return@LaunchedEffect
-                        }
-                        val id = incomingIntent.getLongExtra(NotificationHelper.EXTRA_OPEN_MESSAGE_ID, -1L)
-                        if (id <= 0L) return@LaunchedEffect
-                        // Resolve on tap, rather than capturing pre-classification risk in the notification.
-                        val message = database.messageDao().getById(id)
-                        incomingIntent.removeExtra(NotificationHelper.EXTRA_OPEN_MESSAGE_ID)
-                        if (message == null) return@LaunchedEffect
-                        if (NotificationNavigationPolicy.opensConversation(message)) {
-                            navController.openReplyThread(message, focusComposer = false)
-                        } else {
-                            val current = navController.currentBackStackEntry
-                            if (current?.destination?.route != DETAIL_ROUTE || current.arguments?.getLong("messageId") != id) {
-                                navController.navigate("detail/$id")
-                            }
-                        }
-                        AppContainer.telemetry.logMessageOpen("notification")
                     }
 
                     LaunchedEffect(composePhone, composeMessage, navigationReady) {
@@ -495,7 +557,7 @@ class MainActivity : ComponentActivity() {
                                             throw e
                                         } catch (_: Exception) {
                                             android.widget.Toast.makeText(applicationContext,
-                                                "Couldn’t save this report. Please retry.", android.widget.Toast.LENGTH_LONG).show()
+                                                "Couldn't save this report. Please retry.", android.widget.Toast.LENGTH_LONG).show()
                                         }
                                     }
                                 }
@@ -709,8 +771,41 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         if (intent != null) {
             setIntent(intent)
-            handleIntent(intent)
-            navigationIntent = intent
+            acceptNavigationIntent(intent)
+        }
+    }
+
+    private fun NavController.dispatchNotification(
+        tap: NotificationTap,
+        message: MessageEntity
+    ) {
+        val replyRoute = if (tap.reply) ReplyPolicy.route(message) else null
+
+        val openConversation = if (tap.reply) {
+            replyRoute == ReplyPolicy.Route.COMPOSER
+        } else {
+            NotificationNavigationPolicy.opensConversation(message)
+        }
+
+        if (openConversation) {
+            openReplyThread(message, focusComposer = tap.reply)
+        } else {
+            val current = currentBackStackEntry
+
+            if (current?.destination?.route != DETAIL_ROUTE ||
+                current.arguments?.getLong("messageId") != tap.messageId
+            ) {
+                navigate("detail/${tap.messageId}")
+            }
+
+            if (replyRoute == ReplyPolicy.Route.CONFIRM) {
+                currentBackStackEntry?.savedStateHandle
+                    ?.set(REPLY_WARNING, true)
+            }
+        }
+
+        if (!tap.reply) {
+            AppContainer.telemetry.logMessageOpen("notification")
         }
     }
 
@@ -973,6 +1068,8 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val PENDING_NOTIFICATION_TAPS =
+            "com.smsclassifier.app.pendingNotificationTaps.v1"
         private const val DETAIL_ROUTE = "detail/{messageId}"
         private const val THREAD_ROUTE = "thread/{threadId}"
         private const val REPLY_WARNING = "replyWarning"
