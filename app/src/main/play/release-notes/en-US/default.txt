@@ -1,3 +1,2 @@
-v1.3.1 - More reliable Pro restoration
-- SMS Classifier rechecks your yearly Pro subscription when Google Play temporarily leaves it out of your purchases.
-- Fixed a startup issue that could overwrite a restored purchase.
+v1.3.2 - Android compatibility
+- Updated a native library for phones that use 16 KB memory pages.
