@@ -102,14 +102,18 @@ class NotificationContentRoutingTest {
                 waitForText(phone.body)
                 rule.onNodeWithTag("detail-scroll").assertExists()
                 rule.onNodeWithTag("detail-reply").assertExists()
+                android.util.Log.i("NotifRouteTest", "Recreating after the risk update")
                 scenario.recreate()
+                android.util.Log.i("NotifRouteTest", "Recreation returned")
                 waitForText(phone.body)
                 rule.onNodeWithTag("detail-scroll").assertExists()
 
+                android.util.Log.i("NotifRouteTest", "Restored detail verified")
                 scenario.onActivity { it.startActivity(NotificationHelper.messageContentIntent(context, flagged.id)) }
                 waitForText(flagged.body)
                 rule.onNodeWithTag("detail-scroll").assertExists()
                 rule.onNodeWithTag("detail-reply").assertExists()
+                android.util.Log.i("NotifRouteTest", "Final detail verified")
             } finally {
                 // AndroidX tracks lifecycle callbacks against the launch Intent's
                 // filter identity. Warm notifications replace Activity.intent with
@@ -117,7 +121,9 @@ class NotificationContentRoutingTest {
                 try {
                     scenario.onActivity { it.intent = Intent(launch) }
                 } finally {
+                    android.util.Log.i("NotifRouteTest", "Closing activity")
                     scenario.close()
+                    android.util.Log.i("NotifRouteTest", "Activity closed")
                 }
             }
         } finally {

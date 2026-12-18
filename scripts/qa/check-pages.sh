@@ -16,6 +16,7 @@ timeout 90 adb shell am wait-for-broadcast-idle
 
 diagnostics() {
   # Only ever run on a fresh emulator with synthetic fixtures.
+  adb logcat -d -s NotifRouteTest:I || true
   adb shell dumpsys activity exit-info "$app" || true
   adb logcat -b crash -d | head -100 || true
   adb logcat -b system -b main -b events -d | grep -Ei "kill.*smsclassifier|am_crash|am_anr|am_proc_died.*smsclassifier|lowmemorykiller|fatal signal|instrumentation failed|AndroidRuntime.*Exception" | tail -40 || true
@@ -44,3 +45,9 @@ run_tests() {
 classifier=com.smsclassifier.app.classification.NativePageSizeTest
 run_tests classifier 2 -e class "$classifier"
 run_tests remaining 22 -e notClass "$classifier"
+# Exercise recreation and final destruction in fresh instrumentation processes.
+if [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 35 ]]; then
+  for pass in 1 2 3; do
+    run_tests "routing-$pass" 2 -e class com.smsclassifier.app.ui.NotificationContentRoutingTest
+  done
+fi
