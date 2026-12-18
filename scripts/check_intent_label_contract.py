@@ -171,10 +171,10 @@ def load_kotlin_labels(kotlin_path: Path) -> list[str]:
     try:
         text = kotlin_path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
-        raise ContractError(f"Missing Kotlin classifier file: {kotlin_path}") from exc
+        raise ContractError(f"Missing Kotlin label file: {kotlin_path}") from exc
 
     try:
-        return extract_kotlin_list(text, "private fun mapIntentIndex")
+        return extract_kotlin_list(text, "val modelOrder = listOf(")
     except ContractError:
         raise
     except Exception as exc:  # pragma: no cover - defensive
@@ -208,7 +208,7 @@ def check_contract(
     root = repo_root or default_repo_root()
     metadata_path = metadata_path or root / "app/src/main/assets/model_metadata.json"
     pickle_path = pickle_path or root / "trained_models/label_encoder_intent.pkl"
-    kotlin_path = kotlin_path or root / "app/src/main/java/com/smsclassifier/app/classification/OnDeviceClassifier.kt"
+    kotlin_path = kotlin_path or root / "app/src/main/java/com/smsclassifier/app/classification/OtpIntentLabels.kt"
 
     metadata_labels = load_metadata_labels(metadata_path)
     ensure_equal("model_metadata.json otp_intent.class_names", metadata_labels, REQUIRED_CANONICAL_LABELS)
@@ -219,7 +219,7 @@ def check_contract(
         ensure_equal("label_encoder_intent.pkl classes_", pickle_labels, REQUIRED_CANONICAL_LABELS)
 
     kotlin_labels = load_kotlin_labels(kotlin_path)
-    ensure_equal("OnDeviceClassifier.kt mapIntentIndex()", kotlin_labels, REQUIRED_CANONICAL_LABELS)
+    ensure_equal("OtpIntentLabels.kt modelOrder", kotlin_labels, REQUIRED_CANONICAL_LABELS)
 
     return {
         "metadata_labels": metadata_labels,

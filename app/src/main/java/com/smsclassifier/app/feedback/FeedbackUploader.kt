@@ -2,6 +2,7 @@ package com.smsclassifier.app.feedback
 
 import com.smsclassifier.app.BuildConfig
 import com.smsclassifier.app.classification.LinkVerdict
+import com.smsclassifier.app.classification.OtpIntentLabels
 import com.smsclassifier.app.util.AppLog
 import com.smsclassifier.app.util.SmsRedactor
 import java.io.IOException
@@ -96,17 +97,10 @@ object FeedbackPayloadPolicy {
         "not_recurring",
         "missed_reminder"
     )
-    val otpIntents = setOf(
-        "NOT_OTP",
-        "APP_ACCOUNT_CHANGE_OTP",
-        "APP_LOGIN_OTP",
-        "BANK_OR_CARD_TXN_OTP",
-        "DELIVERY_OR_SERVICE_OTP",
-        "FINANCIAL_LOGIN_OTP",
-        "GENERIC_APP_ACTION_OTP",
-        "KYC_OR_ESIGN_OTP",
-        "UPI_TXN_OR_PIN_OTP"
-    )
+    // Preserve the feedback order while checking the encoder order separately.
+    val otpIntents: Set<String> = OtpIntentLabels.modelOrder
+        .sortedBy { if (it == "NOT_OTP") 0 else 1 }
+        .toSet()
 
     fun stableReportEventId(
         installId: String,

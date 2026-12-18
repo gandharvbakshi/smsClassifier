@@ -1,38 +1,31 @@
 package com.smsclassifier.app.classification
 
-import ai.onnxruntime.OnnxTensor
-import ai.onnxruntime.OrtEnvironment
-import ai.onnxruntime.TensorInfo
 import android.system.Os
 import android.system.OsConstants
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NativePageSizeTest {
     @Test
-    fun loadAndRunAllPackagedModels() {
+    fun packagedAssetsAndActiveClassificationWorkOnExpectedPages() {
         val pageSize = Os.sysconf(OsConstants._SC_PAGESIZE)
         InstrumentationRegistry.getArguments().getString("expectedPageSize")?.let {
             assertEquals("Wrong emulator page size", it.toLong(), pageSize)
         }
-        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
-        val env = OrtEnvironment.getEnvironment()
-        for (model in listOf("model_intent.onnx", "model_isotp.onnx", "model_phishing.onnx")) {
-            val bytes = assets.open(model).use { it.readBytes() }
-            env.createSession(bytes).use { session ->
-                val input = session.inputInfo.entries.single()
-                val shape = (input.value.info as TensorInfo).shape
-                assertEquals(2, shape.size)
-                val width = shape[1].toInt()
-                assertTrue("Invalid input for $model", width > 0)
-                OnnxTensor.createTensor(env, arrayOf(FloatArray(width))).use { tensor ->
-                    session.run(mapOf(input.key to tensor)).use { result ->
-                        assertTrue("Missing result for $model on $pageSize", result.size() > 0)
-                    }
-                }
-            }
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val assets = context.assets.list("").orEmpty().toSet()
+        assertTrue(assets.containsAll(listOf("feature_map.json", "model_metadata.json")))
+        assertTrue(assets.none { it.endsWith(".onnx") })
+        val extractor = FeatureExtractor(context)
+        val local = HeuristicOnlyClassifier()
+        runBlocking {
+            val login = extractor.extractFeatures("Your OTP for bank account login is 731542. Do not share it.", "DEMO")
+            assertEquals(true, local.predict(login).isOtp)
+            val chat = extractor.extractFeatures("See you at the bookshop after lunch.", "Anika")
+            assertTrue(local.predict(chat).isOtp != true)
         }
     }
 }

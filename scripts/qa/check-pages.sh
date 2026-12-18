@@ -16,7 +16,4 @@ run_tests() {
     return 1
   fi
 }
-result=0
-run_tests -e class com.smsclassifier.app.classification.NativePageSizeTest || result=1
-run_tests -e notClass com.smsclassifier.app.classification.NativePageSizeTest || result=1
-exit "$result"
+run_tests

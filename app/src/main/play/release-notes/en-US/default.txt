@@ -1,2 +1,2 @@
 v1.3.2 - Android compatibility
-- Updated a native library for phones that use 16 KB memory pages.
+- Removed an unused library to support phones with 16 KB memory pages and reduce download size.

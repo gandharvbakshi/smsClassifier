@@ -30,7 +30,7 @@ def write_fixture_tree(
 ) -> dict[str, Path]:
     metadata_path = base / "app/src/main/assets/model_metadata.json"
     pickle_path = base / "trained_models/label_encoder_intent.pkl"
-    kotlin_path = base / "app/src/main/java/com/smsclassifier/app/classification/OnDeviceClassifier.kt"
+    kotlin_path = base / "app/src/main/java/com/smsclassifier/app/classification/OtpIntentLabels.kt"
 
     metadata_path.parent.mkdir(parents=True, exist_ok=True)
     pickle_path.parent.mkdir(parents=True, exist_ok=True)
@@ -55,16 +55,13 @@ def write_fixture_tree(
         pickle.dump(encoder, fh, protocol=4)
 
     if kotlin_text is None:
-        label_lines = "".join(f'            "{label}",\n' for label in kotlin_labels)
+        label_lines = "".join(f'        "{label}",\n' for label in kotlin_labels)
         kotlin_text = (
             "package com.smsclassifier.app.classification\n\n"
-            "class OnDeviceClassifier {\n"
-            "    private fun mapIntentIndex(index: Int): String {\n"
-            "        val intents = listOf(\n"
+            "internal object OtpIntentLabels {\n"
+            "    val modelOrder = listOf(\n"
             f"{label_lines}"
-            "        )\n"
-            "        return intents.getOrNull(index) ?: \"UNKNOWN\"\n"
-            "    }\n"
+            "    )\n"
             "}\n"
         )
 
@@ -117,7 +114,7 @@ class IntentLabelContractTests(unittest.TestCase):
                     kotlin_path=files["kotlin"],
                 )
 
-            self.assertIn("OnDeviceClassifier.kt mapIntentIndex()", str(ctx.exception))
+            self.assertIn("OtpIntentLabels.kt modelOrder", str(ctx.exception))
             self.assertIn("drifted", str(ctx.exception))
 
     def test_missing_labels_fails(self) -> None:
@@ -152,12 +149,10 @@ class IntentLabelContractTests(unittest.TestCase):
                 kotlin_labels=REQUIRED_CANONICAL_LABELS,
                 kotlin_text=(
                     "package com.smsclassifier.app.classification\n\n"
-                    "class OnDeviceClassifier {\n"
-                    "    private fun mapIntentIndex(index: Int): String {\n"
-                    "        val intents = listOf(\n"
+                    "internal object OtpIntentLabels {\n"
+                    "    val modelOrder = listOf(\n"
                     '            "APP_ACCOUNT_CHANGE_OTP",\n'
                     '            "APP_LOGIN_OTP"\n'
-                    "    }\n"
                     "}\n"
                 ),
             )

@@ -3,9 +3,6 @@
 # Keep app classes
 -keep class com.smsclassifier.app.** { *; }
 
-# Keep ONNX Runtime
--keep class ai.onnxruntime.** { *; }
-
 # Keep Kotlin serialization
 -keepattributes *Annotation*, InnerClasses
 -dontnote kotlinx.serialization.AnnotationsKt
