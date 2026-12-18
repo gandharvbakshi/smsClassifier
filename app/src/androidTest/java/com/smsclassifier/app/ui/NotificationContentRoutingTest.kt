@@ -47,8 +47,13 @@ class NotificationContentRoutingTest {
         }
         try {
             ActivityScenario.launch<MainActivity>(launch).use {
-                waitForText(message.body)
-                rule.onNodeWithContentDescription("Message").assertIsDisplayed().assertIsFocused()
+                try {
+                    waitForText(message.body)
+                    rule.onNodeWithContentDescription("Message").assertIsDisplayed().assertIsFocused()
+                } catch (failure: Throwable) {
+                    android.util.Log.e("NotifRouteTest", "reply before teardown", failure)
+                    throw failure
+                }
             }
         } finally {
             runBlocking { dao.delete(message.id) }
@@ -114,6 +119,9 @@ class NotificationContentRoutingTest {
                 rule.onNodeWithTag("detail-scroll").assertExists()
                 rule.onNodeWithTag("detail-reply").assertExists()
                 android.util.Log.i("NotifRouteTest", "Final detail verified")
+            } catch (failure: Throwable) {
+                android.util.Log.e("NotifRouteTest", "before test teardown", failure)
+                throw failure
             } finally {
                 // AndroidX tracks lifecycle callbacks against the launch Intent's
                 // filter identity. Warm notifications replace Activity.intent with

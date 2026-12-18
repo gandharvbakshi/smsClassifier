@@ -288,6 +288,7 @@ class MainActivity : ComponentActivity() {
                         currentRoute != "consent_onboarding"
 
                     LaunchedEffect(incomingIntent, navigationReady) {
+                        try {
                         if (!navigationReady || incomingIntent?.action != NotificationHelper.ACTION_REPLY) {
                             return@LaunchedEffect
                         }
@@ -311,9 +312,14 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         }
+                        } catch (failure: Throwable) {
+                            android.util.Log.e("NotifRouteTest", "notification dispatch failed", failure)
+                            throw failure
+                        }
                     }
 
                     LaunchedEffect(incomingIntent, navigationReady) {
+                        try {
                         if (!navigationReady || incomingIntent?.action != NotificationHelper.ACTION_OPEN_MESSAGE) {
                             return@LaunchedEffect
                         }
@@ -334,6 +340,10 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                         AppContainer.telemetry.logMessageOpen("notification")
+                        } catch (failure: Throwable) {
+                            android.util.Log.e("NotifRouteTest", "notification dispatch failed", failure)
+                            throw failure
+                        }
                     }
 
                     LaunchedEffect(composePhone, composeMessage, navigationReady) {
