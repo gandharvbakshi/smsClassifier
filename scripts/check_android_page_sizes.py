@@ -76,7 +76,7 @@ def data_offset(source, entry):
     return entry.header_offset + LOCAL.size + namesize + extrasize
 
 
-def scan(source, apk, report=print):
+def scan(source, apk, report=print, *, reject_onnx=False):
     native = checked = failures = 0
     seen = set()
     with zipfile.ZipFile(source) as archive:
@@ -86,6 +86,12 @@ def scan(source, apk, report=print):
                     and ".." not in name.split("/") and "//" not in name,
                     "malformed ZIP path: " + repr(name))
 
+            leaf = name.rsplit("/", 1)[-1].lower()
+            if reject_onnx and (leaf.endswith(".onnx") or
+                                (leaf.startswith("libonnxruntime") and
+                                 leaf.endswith(".so"))):
+                report("FAIL unexpected ONNX artifact: " + repr(name))
+                failures += 1
             match = LIB.search(name)
             if not match:
                 continue
@@ -119,7 +125,9 @@ def scan(source, apk, report=print):
                 failures += 1
                 report("FAIL {!r}: {}".format(name, exc))
 
-    if not native:
+    if failures:
+        report("FAIL: {} artifact errors".format(failures))
+    elif not native:
         report("PASS: no native libraries")
     elif not checked:
         report("PASS: no relevant 64-bit native libraries")
@@ -159,7 +167,7 @@ def self_test():
 
         buf.seek(0)
         messages = []
-        actual = scan(buf, apk, messages.append)
+        actual = scan(buf, apk, messages.append, reject_onnx=True)
         if actual != expected:
             raise AssertionError("{}: {} != {}; {}".format(
                 label, actual, expected, messages))
@@ -186,11 +194,16 @@ def self_test():
     case("no native libraries", b"synthetic", (0, 0), "classes.dex")
     case("32-bit only", b"ignored", (0, 0),
          "lib/armeabi-v7a/libsample.so")
+    case("aligned ONNX runtime", fixture(), bad,
+         "base/lib/arm64-v8a/libonnxruntime4j_jni.so")
+    case("nested model", b"model", (0, 1), "base/assets/models/test.onnx")
     print("PASS: synthetic regression tests")
 
 
 def main():
     parser = argparse.ArgumentParser(description="Android 16 KB verifier")
+    parser.add_argument("--reject-onnx", action="store_true",
+                        help="Reject bundled ONNX models and runtime libraries")
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("artifacts", nargs="*", type=Path)
     args = parser.parse_args()
@@ -207,7 +220,7 @@ def main():
             suffix = path.suffix.lower()
             require(suffix in (".apk", ".aab"), "expected .apk or .aab")
             with path.open("rb") as source:
-                _, errors = scan(source, suffix == ".apk")
+                _, errors = scan(source, suffix == ".apk", reject_onnx=args.reject_onnx)
             failed |= errors != 0
         except Exception as exc:
             print("FAIL {}: {}".format(path, exc), file=sys.stderr)
