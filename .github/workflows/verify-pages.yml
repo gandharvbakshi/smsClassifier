@@ -1,0 +1,45 @@
+name: Android 15 notification control on build 60
+on:
+  push:
+    branches: ['qa/sms-60-routing-control']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: 35
+            target: google_apis
+            bytes: 4096
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build the offline app with synthetic fixtures
+        run: |
+          sed -i '/^org.gradle.java.home=/d' gradle.properties
+          cp scripts/qa/offline-fixture.json app/src/debug/google-services.json
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36.1' 'platform-tools'
+          bash gradlew --no-daemon -I scripts/qa/isolated.gradle :app:assembleDebug :app:assembleDebugAndroidTest :app:testDebugUnitTest --max-workers=3
+      - name: Enable emulator acceleration on this disposable runner
+        run: |
+          sudo chown "$USER" /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          profile: pixel_6
+          # The default 2560 MB guest killed test and system services on the 16 KB image.
+          ram-size: 6144M
+          disable-animations: true
+          script: bash scripts/qa/check-pages.sh ${{ matrix.bytes }}
